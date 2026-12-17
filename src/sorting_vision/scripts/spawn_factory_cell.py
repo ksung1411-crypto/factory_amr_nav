@@ -247,6 +247,9 @@ def main():
         link = ET.SubElement(model, "link", {"name": "tray"})
         for name, pose, size in (
             ("floor", "0 0 .07 0 0 0", ".56 .64 .10"),
+            # Bridge the conveyor lip with a steep inlet that ends before the
+            # center of the tray, so a tilted carton cannot rest on the ramp.
+            ("inlet_chute", "0 .20 .344 .96 0 0", ".46 .47 .012"),
             ("end", "0 -.30 .19 0 0 0", ".56 .04 .24"),
             ("left", "-.26 0 .19 0 0 0", ".04 .64 .24"),
             ("right", ".26 0 .19 0 0 0", ".04 .64 .24"),
@@ -256,6 +259,14 @@ def main():
                 ET.SubElement(item, "pose").text = pose
                 box = ET.SubElement(ET.SubElement(item, "geometry"), "box")
                 ET.SubElement(box, "size").text = size
+                if name == "inlet_chute" and kind == "collision":
+                    surface = ET.SubElement(item, "surface")
+                    friction = ET.SubElement(ET.SubElement(surface, "friction"), "ode")
+                    ET.SubElement(friction, "mu").text = ".14"
+                    ET.SubElement(friction, "mu2").text = ".14"
+                    bullet = ET.SubElement(surface.find("friction"), "bullet")
+                    ET.SubElement(bullet, "friction").text = ".14"
+                    ET.SubElement(bullet, "friction2").text = ".14"
         tray.sdf = '<sdf version="1.9">' + ET.tostring(model, encoding="unicode") + '</sdf>'
 
     ok, response = gz.request("/world/factory/create_multiple", request,

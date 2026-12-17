@@ -35,7 +35,7 @@ ETA_LINE_Y = 0.35
 ETA_CALIBRATION_MIN_Y, ETA_CALIBRATION_MAX_Y = 0.50, 0.75
 ETA_Y_SCALE, ETA_Y_OFFSET = 1.06224, -0.05045
 TRACK_TIMEOUT_S = 1.05
-TRACK_RECOVERY_TIMEOUT_S = 1.25
+TRACK_RECOVERY_TIMEOUT_S = 1.65
 
 
 def recent_y_speed(samples):
@@ -181,6 +181,22 @@ class OverheadVision(Node):
                 if late and (not belt_known or not unique or lateral_gap > 0.02):
                     continue
                 predicted_y, limit = old_point["y"], 0.08
+                if (elapsed > 0.5 and belt_running and unique and lateral_gap <= 0.018
+                        and point["y"] < old_point["y"] and speed is not None
+                        and -0.25 <= speed <= -0.025):
+                    # Bridge a camera gap using belt displacement when the
+                    # measured speed has drifted. Require one unambiguous
+                    # same-color candidate and corroborate the motion.
+                    belt_y = old_point["y"] - belt_speed * elapsed
+                    measured_y = old_point["y"] + speed * elapsed
+                    belt_error = abs(point["y"] - belt_y)
+                    if belt_error <= 0.025 and abs(point["y"] - measured_y) <= 0.06:
+                        pairs.append((math.hypot(lateral_gap, belt_error), index, track_id))
+                        if self.track_diagnostics:
+                            self.get_logger().info(
+                                f"RGB moving recovery: id={track_id} gap_s={elapsed:.3f} "
+                                f"belt_error_m={belt_error:.4f}")
+                        continue
                 if elapsed > 0.5:
                     # At the commanded stop, the old speed overpredicts travel
                     # across a frame gap. Accept only a unique forward match at

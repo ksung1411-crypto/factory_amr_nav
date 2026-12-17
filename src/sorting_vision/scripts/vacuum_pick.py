@@ -1263,7 +1263,10 @@ class VacuumPick(Node):
                           short_wrist_target=0.11 if color == "red" else None,
                           constrain_wrist_search=slot != "red_3")
         if fixed_path:
-            target_z = transfer_z - 0.03 if slot in ("red_5", "green") else transfer_z
+            # The recorded clearance belongs to the destination slot. A
+            # replacement carton can have a different Gazebo model suffix.
+            lower_endpoint = (color, layer, column) in {("green", 0, 0), ("red", 1, 0)}
+            target_z = transfer_z - 0.03 if lower_endpoint else transfer_z
             self.replay_transfer_path(fixed_path, px, py, target_z, color, final_wrist_limit)
         elif max_travel is not None:
             # These two cartons require the approved straight transfer.

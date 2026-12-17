@@ -20,7 +20,8 @@
   AMCL 위치 추정 오차는 평균 약 11 cm라 그대로는 포크가 포켓에 못 들어간다. 실제 지게차는 포켓을 찾는 센서로 맞춘다.
   Nav2 이동(TO_ZONE·TO_OUTBOUND·RETURN)은 AMCL 위치로 한다.
 
-성능: 시뮬레이션 시간을 쓰지 않는다(time.monotonic). Gazebo 위치는 gz.transport로 10 Hz 직접 받는다.
+Gazebo 위치와 시각은 gz.transport로 직접 받는다. 직진·회전 제한은
+Gazebo 시각, 위치 수신 및 미션 통신 감시는 실제 시각을 쓴다.
 """
 import math
 import os
@@ -38,7 +39,7 @@ from geometry_msgs.msg import PoseStamped, Twist
 from gz.msgs10.pose_v_pb2 import Pose_V
 from gz.transport13 import Node as GzNode
 from gz.transport13 import SubscribeOptions
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -61,6 +62,25 @@ class Aborted(Exception):
 
 def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
+
+
+class NavTurnBudget:
+    """Count actual rotation while the forklift remains in one small area."""
+
+    def __init__(self, pose):
+        self.anchor = pose[:2]
+        self.yaw = pose[2]
+        self.travel = 0.0
+
+    def exceeded(self, pose):
+        if math.hypot(pose[0] - self.anchor[0], pose[1] - self.anchor[1]) > 0.20:
+            self.anchor = pose[:2]
+            self.travel = 0.0
+        else:
+            # Sum both directions, including paths that oscillate or cross ±π.
+            self.travel += abs(wrap(pose[2] - self.yaw))
+        self.yaw = pose[2]
+        return self.travel >= math.radians(150)
 
 
 class FetchZoneServer(Node):
@@ -93,7 +113,10 @@ class FetchZoneServer(Node):
         self.lock = threading.Lock()
         self.poses = {}               # Gazebo 실제 위치: 이름 → (x, y, yaw)
         self.poses_time = 0.0
+        self.robot_sim_time = None
+        self.robot_progress_time = 0.0
         self.lift_pos = None
+        self.lift_sample_time = 0.0
         self.pallet_state = {}        # 이름 → "attached" / "detached"
         self.inventory = None
         self.busy = False
@@ -115,6 +138,9 @@ class FetchZoneServer(Node):
         self.create_subscription(Bool, '/e_stop', lambda m: self.halt.__setitem__('e_stop', m.data), LATCHED,
                                  callback_group=cb)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
+        self.planner = ActionClient(self, ComputePathToPose, 'compute_path_to_pose', callback_group=cb)
+        self.nav_tree = os.path.join(get_package_share_directory('forklift_mission'), 'config',
+                                     'short_route.xml')
         self.spawn_cli = self.create_client(SpawnPallet, '/forklift/spawn_pallet', callback_group=cb)
 
         self.gz = GzNode()
@@ -135,7 +161,9 @@ class FetchZoneServer(Node):
 
     def _on_joints(self, msg):
         if 'lift_joint' in msg.name:
-            self.lift_pos = msg.position[msg.name.index('lift_joint')]
+            with self.lock:
+                self.lift_pos = msg.position[msg.name.index('lift_joint')]
+                self.lift_sample_time = time.monotonic()
 
     def _on_poses(self, msg):
         poses = {}
@@ -148,6 +176,27 @@ class FetchZoneServer(Node):
             with self.lock:
                 self.poses.update(poses)
                 self.poses_time = time.monotonic()
+                if self.robot in poses:
+                    stamp = msg.header.stamp
+                    sim_time = stamp.sec + stamp.nsec * 1e-9
+                    if sim_time != self.robot_sim_time:
+                        self.robot_progress_time = self.poses_time
+                    self.robot_sim_time = sim_time
+
+    def motion_time(self):
+        # Use the robot pose stamp so slow Gazebo rendering does not consume
+        # the movement budget. A stalled simulator still aborts in wall time.
+        with self.lock:
+            if (self.robot_sim_time is None
+                    or time.monotonic() - self.robot_progress_time > 2.0):
+                raise Aborted('Gazebo 지게차 위치 시각이 2초 넘게 진행되지 않음')
+            return self.robot_sim_time
+
+    def motion_elapsed(self, start):
+        elapsed = self.motion_time() - start
+        if elapsed < 0:
+            raise Aborted('이동 중 Gazebo 시각이 초기화됨')
+        return elapsed
 
     def pose(self, name):
         with self.lock:
@@ -175,10 +224,13 @@ class FetchZoneServer(Node):
         self.gh = gh
         self.stage = None
         t0 = time.monotonic()
+        # The sorting zone can start filling its replacement pallet while
+        # this forklift is returning. Count the cargo before moving it.
+        cargo_count = self._count(color)
         try:
             self.run(color, gh)
             result.success = True
-            result.delivered_count = self._count(color)
+            result.delivered_count = cargo_count
             gh.succeed()
             self.get_logger().info(f'{color} 반출 완료 ({time.monotonic() - t0:.0f}초)')
         except Aborted as e:
@@ -198,14 +250,15 @@ class FetchZoneServer(Node):
         z = self.zone['pallets'][color]
         pre = z['pre_dock']
         pallet = self.pallet_in_zone(color)
-        slot_i, slot = self.free_slot()
-        self.get_logger().info(f'{color} 반출 시작: {pallet} → 출고장 O{slot_i + 1}')
+        self.free_outbound_slots()
+        self.get_logger().info(f'{color} 반출 시작: {pallet}')
         heading = pre['yaw']
 
         # 1) 구역 진입 직전까지
         self.feedback('TO_ZONE')
         self.set_lift(0.0, wait=False)
-        self.nav_to(pre['x'], pre['y'], heading, f'{color} 진입 직전')
+        self.nav_to(pre['x'], pre['y'], heading, f'{color} 진입 직전',
+                    pickup_handoff=color == 'BLUE')
 
         # 2) 정렬 → 포크 넣기 (팔레트 실제 위치 기준)
         self.feedback('ALIGN')
@@ -238,15 +291,15 @@ class FetchZoneServer(Node):
         self.feedback('TO_OUTBOUND')
         ob = self.zone['outbound']
         drop_heading = ob['pre_drop_yaw']
-        self.nav_to(ob['pre_drop_x'], slot['y'], drop_heading, f'출고장 O{slot_i + 1} 앞')
+        # Keep the existing clear approach corridor. Pick the reachable free
+        # slot with the shortest costmap-checked route from the loaded forklift.
+        slot_i, slot, approach = self.nearest_outbound_slot(drop_heading)
+        self.nav_to(approach.pose.position.x, approach.pose.position.y,
+                    drop_heading, f'출고장 O{slot_i + 1} 정렬 전', outbound_handoff=True)
 
         # 6) 들어가서 내려놓기
         self.feedback('DROP')
-        dx, dy = math.cos(drop_heading), math.sin(drop_heading)
-        self.drive_line(slot['x'] - FORK_CENTER_X * dx, slot['y'] - FORK_CENTER_X * dy, drop_heading,
-                        self.p('approach_speed'), '출고장 칸')
-        self.set_lift(0.0)
-        self.detach(pallet)
+        self.place_outbound(pallet, slot, drop_heading)
 
         # 7) 빠져나와 대기점으로
         self.feedback('RETURN')
@@ -254,6 +307,32 @@ class FetchZoneServer(Node):
         sb = self.zone['standby']
         self.nav_to(sb['x'], sb['y'], sb['yaw'], '대기점')
         self.feedback('RETURN', done=True)
+
+    def place_outbound(self, pallet, slot, nominal_heading):
+        rx, ry, ryaw = self.pose(self.robot)
+        px, py, pyaw = self.pose(pallet)
+        # The attachment preserves the actual pallet offset and yaw on the
+        # forks. Aim the carried pallet at the slot, using its 180° symmetry.
+        nominal_error = 0.5 * wrap(2.0 * (pyaw + wrap(nominal_heading - ryaw) - slot['yaw']))
+        heading = wrap(nominal_heading - nominal_error)
+        if abs(wrap(heading - ryaw)) > math.radians(70):
+            raise Aborted('출고장 접근 방향 오차가 커서 하역 정지')
+        self.rotate_to(heading)
+        delta = wrap(heading - ryaw)
+        tx = slot['x'] - ((px - rx) * math.cos(delta) - (py - ry) * math.sin(delta))
+        ty = slot['y'] - ((px - rx) * math.sin(delta) + (py - ry) * math.cos(delta))
+        self.correct_lateral(tx, ty, heading)
+        self.rotate_to(heading)
+        self.drive_line(tx, ty, heading, self.p('insert_speed'), '출고장 팔레트 정렬')
+        px, py, pyaw = self.pose(pallet)
+        error = math.hypot(px - slot['x'], py - slot['y'])
+        yaw_error = abs(0.5 * wrap(2.0 * (pyaw - slot['yaw'])))
+        self.get_logger().info(
+            f'{pallet} 하역 직전 오차: 중심 {error * 100:.1f} cm, 방향 {math.degrees(yaw_error):.1f}°')
+        if error > 0.04 or yaw_error > math.radians(4):
+            raise Aborted('출고장 팔레트 위치 또는 방향 오차가 커서 하역 정지')
+        self.set_lift(0.0)
+        self.detach(pallet)
 
     # ------------------------------------------------------------------ 판단
     def pallet_in_zone(self, color):
@@ -273,14 +352,72 @@ class FetchZoneServer(Node):
             raise Aborted(f'{color} 구역에 팔레트가 없음')
         return best[0]
 
-    def free_slot(self):
-        for i, s in enumerate(self.zone['outbound']['slots']):
-            with self.lock:
-                taken = any(math.hypot(x - s['x'], y - s['y']) < 0.35
-                            for n, (x, y, _) in self.poses.items() if n.startswith('pallet_'))
-            if not taken:
-                return i, s
-        raise Aborted('출고장 빈 칸이 없음')
+    def free_outbound_slots(self):
+        with self.lock:
+            occupied = [(x, y) for name, (x, y, _) in self.poses.items() if name.startswith('pallet_')]
+        free = [(i, slot) for i, slot in enumerate(self.zone['outbound']['slots'])
+                if all(math.hypot(x - slot['x'], y - slot['y']) >= 0.35 for x, y in occupied)]
+        if not free:
+            raise Aborted('출고장 빈 칸이 없음')
+        return free
+
+    def nearest_outbound_slot(self, heading):
+        if not self.planner.wait_for_server(timeout_sec=5.0):
+            raise Aborted('Nav2 경로 계산 서버가 없음')
+        pre_x = self.zone['outbound']['pre_drop_x']
+        candidates = []
+        for i, slot in self.free_outbound_slots():
+            # Keep the goal on the unloading line. Alternate distances let
+            # Nav2 approach that line from the front of the open staging area.
+            for offset in (1.2, 1.5, 1.8):
+                approach = self.nav_pose(pre_x - offset * math.cos(heading),
+                                         slot['y'] - offset * math.sin(heading), heading)
+                goal = ComputePathToPose.Goal(goal=approach, planner_id='GridBased')
+                pending = self.planner.send_goal_async(goal)
+                deadline = time.monotonic() + 5.0
+                while not pending.done() and time.monotonic() < deadline:
+                    self.check_cancel()
+                    time.sleep(0.05)
+                if not pending.done() or not pending.result().accepted:
+                    continue
+                handle = pending.result()
+                result = handle.get_result_async()
+                deadline = time.monotonic() + 5.0
+                while not result.done() and time.monotonic() < deadline:
+                    self.check_cancel()
+                    time.sleep(0.05)
+                if not result.done():
+                    handle.cancel_goal_async()
+                    continue
+                response = result.result()
+                points = [pose.pose.position for pose in response.result.path.poses]
+                if response.status != GoalStatus.STATUS_SUCCEEDED:
+                    continue
+                arrival_error = self.outbound_arrival_error(points, heading)
+                if arrival_error <= math.radians(30):
+                    length = sum(math.hypot(a.x - b.x, a.y - b.y) for a, b in zip(points, points[1:]))
+                    # Include the remaining straight drive after Nav2 so
+                    # a farther handoff does not look artificially shorter.
+                    candidates.append((length + offset, length, i, arrival_error, slot, approach))
+        if not candidates:
+            raise Aborted('하역 방향에 맞춰 진입할 수 있는 출고장 경로를 찾지 못함')
+        _, length, i, arrival_error, slot, approach = min(candidates, key=lambda item: item[:4])
+        self.get_logger().info(f'출고장 O{i + 1}: 접근 경로 {length:.2f} m, '
+                               f'마지막 구간 방향 오차 {math.degrees(arrival_error):.1f}°')
+        return i, slot, approach
+
+    @staticmethod
+    def outbound_arrival_error(points, heading):
+        if len(points) < 2:
+            return math.inf
+        end = points[-1]
+        # Check the end of the path over a useful baseline, not just one
+        # grid cell whose tangent can be distorted by costmap discretization.
+        for point in reversed(points[:-1]):
+            dx, dy = end.x - point.x, end.y - point.y
+            if math.hypot(dx, dy) >= 0.45:
+                return abs(wrap(math.atan2(dy, dx) - heading))
+        return math.inf
 
     def lateral_error(self, px, py, heading):
         """지게차 중심이 팔레트 중심선(진입 방향)에서 옆으로 벗어난 거리 [m] (+ = 왼쪽)."""
@@ -342,18 +479,21 @@ class FetchZoneServer(Node):
         rx, ry, _ = self.pose(self.robot)
         dist0 = abs((tx - rx) * hx + (ty - ry) * hy)
         timeout = timeout or (dist0 / max(speed, 0.02) * 2.5 + 10.0)
-        t0 = time.monotonic()
+        t0 = self.motion_time()
         while True:
             self.check_cancel()
-            t0 += self.wait_while_halted()
+            if self.halted():
+                paused_at = self.motion_time()
+                self.wait_while_halted()
+                t0 += self.motion_elapsed(paused_at)
             rx, ry, ryaw = self.pose(self.robot)
             along = (tx - rx) * hx + (ty - ry) * hy               # + = 목표가 앞
             lat = -hy * (rx - tx) + hx * (ry - ty)                # + = 선 왼쪽에 있음
             dyaw = wrap(ryaw - heading)
             if abs(along) < 0.008:
                 break
-            if time.monotonic() - t0 > timeout:
-                raise Aborted(f'{what}: {timeout:.0f}초 안에 못 감 (남은 거리 {along:.2f} m)')
+            if self.motion_elapsed(t0) > timeout:
+                raise Aborted(f'{what}: Gazebo {timeout:.0f}초 안에 못 감 (남은 거리 {along:.2f} m)')
             v = math.copysign(min(speed, 0.6 * abs(along) + 0.015), along)
             # 옆으로 벗어나면 선 쪽으로 머리를 돌리고(뒤로 갈 땐 반대), 방향 오차를 줄임
             want = -math.copysign(1.0, v) * max(-0.35, min(0.35, 2.5 * lat))
@@ -366,15 +506,18 @@ class FetchZoneServer(Node):
 
     def rotate_to(self, yaw, timeout=20.0):
         """제자리에서 yaw 방향으로 돈다 (차동구동)."""
-        t0 = time.monotonic()
+        t0 = self.motion_time()
         while True:
             self.check_cancel()
-            t0 += self.wait_while_halted()
+            if self.halted():
+                paused_at = self.motion_time()
+                self.wait_while_halted()
+                t0 += self.motion_elapsed(paused_at)
             err = wrap(yaw - self.pose(self.robot)[2])
             if abs(err) < 0.01:
                 break
-            if time.monotonic() - t0 > timeout:
-                raise Aborted(f'제자리 회전 {math.degrees(yaw):.0f}°를 {timeout:.0f}초 안에 못 함')
+            if self.motion_elapsed(t0) > timeout:
+                raise Aborted(f'제자리 회전 {math.degrees(yaw):.0f}°를 Gazebo {timeout:.0f}초 안에 못 함')
             t = Twist()
             t.angular.z = max(-0.5, min(0.5, 1.5 * err + math.copysign(0.05, err)))
             self.cmd_pub.publish(t)
@@ -400,17 +543,31 @@ class FetchZoneServer(Node):
             self.rotate_to(heading)
 
     def set_lift(self, h, wait=True, timeout=10.0):
-        t0 = time.monotonic()
+        self.lift_pub.publish(Float64(data=float(h)))
+        if not wait:
+            return
+        start = self.motion_time()
+        wall_deadline = time.monotonic() + 60.0
+        command = h
+        next_adjustment = 1.0
         while True:
-            self.lift_pub.publish(Float64(data=float(h)))
-            if not wait:
-                return
-            # 팔레트를 실으면 무게 때문에 위치 제어가 1 cm쯤 처진다 (0.12 명령 → 0.108) → 2 cm까지 도착으로 봄
-            if self.lift_pos is not None and abs(self.lift_pos - h) < 0.02:
-                return
-            if time.monotonic() - t0 > timeout:
-                raise Aborted(f'포크가 {h:.2f} m에 못 감 (지금 {self.lift_pos})')
             self.check_cancel()
+            elapsed = self.motion_elapsed(start)
+            with self.lock:
+                actual = self.lift_pos
+                sample_age = time.monotonic() - self.lift_sample_time
+            if actual is not None and sample_age <= 1.0:
+                tolerance = 0.01 if h > 0 else 0.02
+                if abs(actual - h) < tolerance:
+                    return
+                if h > 0 and elapsed >= next_adjustment:
+                    # Compensate measured position droop under load while
+                    # retaining the physical lift target before driving.
+                    command = min(h + 0.04, 0.15, max(h, command + (h - actual)))
+                    next_adjustment = elapsed + 1.0
+            if elapsed >= timeout or time.monotonic() >= wall_deadline:
+                raise Aborted(f'포크 상승/하강 목표 {h:.3f} m, 실측 {actual} m, 최종 명령 {command:.3f} m')
+            self.lift_pub.publish(Float64(data=float(command)))
             time.sleep(0.1)
 
     def _wait_state(self, name, want, pub, timeout=3.0):
@@ -443,19 +600,31 @@ class FetchZoneServer(Node):
         else:
             self.get_logger().info(f'빈 팔레트 스폰: {res.pallet_name}')
 
-    def nav_to(self, x, y, yaw, what):
+    @staticmethod
+    def nav_pose(x, y, yaw):
+        pose = PoseStamped()
+        pose.header.frame_id = 'map'
+        pose.pose.position.x, pose.pose.position.y = float(x), float(y)
+        pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        return pose
+
+    def nav_to(self, x, y, yaw, what, outbound_handoff=False, pickup_handoff=False):
         """Nav2로 (x, y, yaw)까지. 안전 정지·비상정지가 켜지면 목표를 취소하고 기다렸다가 같은 목표를 다시 보낸다
         (Nav2는 멈춘 채 10초가 지나면 '진행 없음'으로 실패하고 복구 동작을 하므로 그냥 두지 않음)."""
+        if pickup_handoff:
+            self.wait_while_halted()
+            rx, ry, ryaw = self.pose(self.robot)
+            if (math.hypot(rx - x, ry - y) < 0.12
+                    and abs(wrap(yaw - ryaw)) < math.radians(10)):
+                self.get_logger().info(f'{what}: 실제 위치가 이미 진입점 허용 범위 내')
+                return
         if not self.nav.wait_for_server(timeout_sec=10.0):
             raise Aborted('Nav2 주행 서버가 없음')
-        goal = NavigateToPose.Goal()
-        ps = PoseStamped()
-        ps.header.frame_id = 'map'
-        ps.pose.position.x, ps.pose.position.y = float(x), float(y)
-        ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
-        goal.pose = ps
+        # Replan with one obstacle-map refresh and no recovery motion.
+        goal = NavigateToPose.Goal(pose=self.nav_pose(x, y, yaw), behavior_tree=self.nav_tree)
         t0 = time.monotonic()
         resumed = False
+        turn_budget = NavTurnBudget(self.pose(self.robot))
         while True:
             t0 += self.wait_while_halted()
             if resumed:
@@ -481,7 +650,12 @@ class FetchZoneServer(Node):
                 if self.gh.is_cancel_requested or time.monotonic() - t0 > self.p('nav_timeout'):
                     handle.cancel_goal_async()
                     time.sleep(0.5)
-                    raise Aborted('취소됨' if self.gh.is_cancel_requested else f'{what}: Nav2 시간 초과')
+                    if self.gh.is_cancel_requested:
+                        raise Aborted('취소됨')
+                    rx, ry, ryaw = self.pose(self.robot)
+                    raise Aborted(f'{what}: Nav2 시간 초과, 실제 위치 '
+                                  f'({rx:.2f}, {ry:.2f}, {math.degrees(ryaw):.0f}°), '
+                                  f'목표 ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
                 if self.halted():
                     handle.cancel_goal_async()          # 멈춘 동안 Nav2가 복구 동작을 하지 않게
                     ts = time.monotonic()
@@ -489,12 +663,57 @@ class FetchZoneServer(Node):
                         time.sleep(0.05)
                     paused = True
                     break
+                try:
+                    robot_pose = self.pose(self.robot)
+                except Aborted:
+                    handle.cancel_goal_async()
+                    raise
+                if turn_budget.exceeded(robot_pose):
+                    handle.cancel_goal_async()
+                    # Keep issuing the higher-priority zero command while
+                    # Nav2 processes the cancellation.
+                    deadline = time.monotonic() + 5.0
+                    while not res.done() and time.monotonic() < deadline:
+                        self.stop()
+                    raise Aborted(f'{what}: 제자리 누적 회전 150° 제한')
+                if outbound_handoff or pickup_handoff:
+                    rx, ry, ryaw = robot_pose
+                    distance = math.hypot(rx - x, ry - y)
+                    angle = abs(wrap(yaw - ryaw))
+                    # End Nav2 in the open staging area before position and
+                    # heading corrections start chasing each other near goal.
+                    # For the pickup, hand off only on the open side of the
+                    # dock and close to its centerline. Existing insertion
+                    # alignment still checks the pallet's actual location.
+                    pickup_ok = (pickup_handoff and distance < 0.35 and abs(rx - x) < 0.12
+                                 and ry >= y - 0.08 and angle < math.radians(20))
+                    outbound_ok = outbound_handoff and distance < 0.70 and angle < math.radians(30)
+                    if pickup_ok or outbound_ok:
+                        handle.cancel_goal_async()
+                        deadline = time.monotonic() + 5.0
+                        while not res.done() and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        if not res.done() or res.result().status not in (
+                                GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
+                            raise Aborted(f'{what}: Nav2 정렬 인계 실패')
+                        self.stop()
+                        self.get_logger().info(
+                            f'{what}: 실제 위치로 정밀 정렬 인계 ({distance:.2f} m, '
+                            f'{math.degrees(angle):.0f}°)')
+                        return
                 time.sleep(0.1)
             if paused:
                 resumed = True
                 continue                                # 기다렸다가 같은 목표를 다시 보냄
             if res.result().status != GoalStatus.STATUS_SUCCEEDED:
-                raise Aborted(f'{what}: Nav2 주행 실패 (상태 {res.result().status})')
+                rx, ry, ryaw = self.pose(self.robot)
+                raise Aborted(f'{what}: Nav2 주행 실패 (상태 {res.result().status}), 실제 위치 '
+                              f'({rx:.2f}, {ry:.2f}, {math.degrees(ryaw):.0f}°), '
+                              f'목표 ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
+            if outbound_handoff:
+                _, _, actual_yaw = self.pose(self.robot)
+                if abs(wrap(yaw - actual_yaw)) > math.radians(30):
+                    raise Aborted(f'{what}: 하역 방향 30° 범위에 진입하지 못함')
             return
 
 

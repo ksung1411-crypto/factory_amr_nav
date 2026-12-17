@@ -34,6 +34,8 @@ from verify_arm_week1 import ArmTrial, main
 
 BELT_SPEED = 0.10
 FACTORY_STANDBY_SPEEDUP = 1.35
+GREEN_PHASE_MAX_FRAME_AGE = 0.65
+GREEN_PHASE_DISPATCH_LEAD = 0.04
 START_Y = 0.24
 CONTACT_Y = 0.12
 LIFT_START_Y = 0.062
@@ -266,32 +268,35 @@ class MovingPickTrial(ArmTrial):
                     f"y={msg.position.y:.4f}, sim_time={self.now():.6f}."
                 )
             forecast = self.forecast_by_color.get(self.color)
-            if forecast is not None and forecast[0] == track:
-                # ETA references y=+0.35 m. Use the remaining travel to
-                # schedule the start of the belt-synchronized trajectory.
+            if self.factory_continuous and self.color == "green":
+                # The measured upstream speed fit can disappear during frame
+                # gaps. Use the same-ID position and confirmed belt command
+                # directly so a missing fit cannot delay this intercept.
+                stamp = seconds(msg.header.stamp)
+                if (not 0 <= sim_now - stamp <= GREEN_PHASE_MAX_FRAME_AGE
+                        or self.belt is None or abs(self.belt[1] - BELT_SPEED) > 0.005):
+                    sleep(0.01)
+                    continue
+                y = ETA_Y_SCALE * msg.position.y + ETA_Y_OFFSET
+                latest_eta = stamp + (y - ETA_LINE_Y) / BELT_SPEED
+                start = stamp + (y - start_y) / BELT_SPEED - GREEN_PHASE_DISPATCH_LEAD
+            elif forecast is not None and forecast[0] == track:
                 latest_eta = forecast[1]
                 start = self.scheduled_intercept(latest_eta, start_y)
+            else:
+                sleep(0.01)
+                continue
+            if sim_now >= start:
                 if self.factory_continuous and self.color == "green":
-                    # The upstream speed estimate can start the arm early.
-                    # Time the existing trajectory from a fresh position on the
-                    # same track, using the conveyor's synchronized speed.
-                    stamp = seconds(msg.header.stamp)
-                    if not 0 <= sim_now - stamp <= 0.15:
-                        sleep(0.01)
-                        continue
-                    y = ETA_Y_SCALE * msg.position.y + ETA_Y_OFFSET
-                    start = stamp + (y - start_y) / BELT_SPEED
-                    if sim_now >= start:
-                        self.get_logger().info(
-                            f"Green pickup RGB phase: track={track}, y={y:.4f}, "
-                            f"stamp={stamp:.3f}, start={start:.3f}, sim_time={sim_now:.3f}."
-                        )
-                if sim_now >= start:
-                    if sim_now - start > 0.10:
-                        raise InterceptionMiss(
-                            f"planned start={start:.3f}s, current={sim_now:.3f}s; intersection window elapsed"
-                        )
-                    return latest_eta, start
+                    self.get_logger().info(
+                        f"Green pickup RGB phase: track={track}, y={y:.4f}, "
+                        f"stamp={stamp:.3f}, start={start:.3f}, sim_time={sim_now:.3f}."
+                    )
+                if sim_now - start > 0.10:
+                    raise InterceptionMiss(
+                        f"planned start={start:.3f}s, current={sim_now:.3f}s; intersection window elapsed"
+                    )
+                return latest_eta, start
             sleep(0.01)
         forecast = self.forecast_by_color.get(self.color)
         if forecast is not None and forecast[0] == track:
@@ -312,9 +317,21 @@ class MovingPickTrial(ArmTrial):
         issued = False
         best = None
         samples = []
-        deadline = monotonic() + 18
+        end = trajectory.joint_trajectory.points[-1].time_from_start
+        sim_deadline = start + seconds(end) + 2.0
+        wall_deadline = monotonic() + 90
+        last_sim, last_progress = start, monotonic()
         try:
-            while not future.done() and monotonic() < deadline:
+            while not future.done():
+                sim_now, wall_now = self.now(), monotonic()
+                if sim_now > last_sim:
+                    last_sim, last_progress = sim_now, wall_now
+                if sim_now < last_sim or wall_now - last_progress > 8.0:
+                    raise RuntimeError("Gazebo clock stopped or reset during synchronized pickup.")
+                # The controller executes in simulation time. Allow slow
+                # rendering while keeping a bounded watchdog for hangs.
+                if sim_now >= sim_deadline or wall_now >= wall_deadline:
+                    raise RuntimeError("Synchronized pickup controller result timed out.")
                 if (self.factory_trial and (self.belt is None
                         or abs(self.belt[1] - BELT_SPEED) > 0.005)):
                     raise RuntimeError("The conveyor command changed during synchronized pickup.")
@@ -355,8 +372,9 @@ class MovingPickTrial(ArmTrial):
                                           belt_command_at_contact_mps=self.belt_command)
                             issued = True
                 sleep(0.018)
-            if not future.done() or future.result().result.error_code.val != 1:
-                raise RuntimeError("Synchronized trajectory did not finish.")
+            result = future.result().result
+            if result.error_code.val != 1:
+                raise RuntimeError(f"Synchronized trajectory failed with MoveIt code {result.error_code.val}.")
         finally:
             if not future.done():
                 handle.cancel_goal_async()

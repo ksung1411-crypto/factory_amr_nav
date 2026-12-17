@@ -485,7 +485,11 @@ class FactorySortManager(Node):
             if self.moving_mode == "moving":
                 # Give validated normal cartons more standby time for every
                 # color. Keep defect confirmation inside the inspection area.
-                upper_y = 0.97 if result["verdict"] == "pass" else 0.90
+                upper_y = 0.90
+                if result["verdict"] == "pass":
+                    # The upstream green intercept leaves less time for the
+                    # same standby and synchronized approach.
+                    upper_y = 1.03 if result["color"] == "GREEN" else 0.97
                 if result.get("position_y", float("inf")) > upper_y:
                     return
             old = self.quality_results.get(key)
