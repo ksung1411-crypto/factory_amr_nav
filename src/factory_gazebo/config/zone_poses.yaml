@@ -11,6 +11,10 @@ pallets:
   BLUE:
     center: {x: 0.0, y: 0.65, yaw: 1.5708}      # P1, 로봇 왼쪽
     pre_dock: {x: 0.0, y: 4.3, yaw: -1.5708}    # 왼쪽 통로에서 −y 방향으로 진입. 2.6이면 포크 끝이 컨베이어에 닿음 → 3.8 (12-01) → 방을 넓혀 4.3 (회전 여유 0.27 → 0.72 m, 12-02 D-118)
+    pickup_via:
+      - {x: -6.35, y: -4.0, yaw: 0.0}  # 대기점에서 동쪽으로 나와 서쪽 벽과 거리를 확보
+      - {x: -4.0, y: 4.05, yaw: 1.5708} # 북쪽을 향해 통로에 도달한 뒤 다음 주행에서 동쪽으로 전환
+      - {x: -0.85, y: 4.3, yaw: 0.0}   # 정렬점 직전까지 같은 통로 중심선을 유지
     aisle: left
   YELLOW:
     center: {x: 0.0, y: -0.65, yaw: 1.5708}     # P4, 로봇 오른쪽
@@ -33,7 +37,14 @@ max_generations: 2
 outbound:
   # 출고장 4칸: 서쪽 벽(x = −10) 앞. 팔레트를 내려놓을 중심, 지게차는 −x 방향으로 들어감
   slots:
-    - {x: -8.3, y: 1.5, yaw: 0.0}
+    - x: -8.3
+      y: 1.5
+      yaw: 0.0
+      # Align west in the open aisle before approaching the unloading line.
+      approach_via: {x: -3.55, y: 1.5}
+      # Use the aisle east of O1 before turning toward standby.
+      return_backout_x: -5.4
+      return_via: {x: -5.45, y: -2.75, yaw: 3.141592653589793}
     - {x: -8.3, y: 0.5, yaw: 0.0}
     - {x: -8.3, y: -0.5, yaw: 0.0}
     - {x: -8.3, y: -1.5, yaw: 0.0}
