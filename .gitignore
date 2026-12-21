@@ -49,3 +49,6 @@ rosbag*/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+
+# VS Code 개인 설정
+.vscode/
