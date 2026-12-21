@@ -30,6 +30,7 @@ from rclpy.action import ActionClient
 COLORS = [c.upper() for c in sys.argv[1:]] or ['RED']
 WS = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 OUT = os.path.join(WS, 'docs', 'videos', f'fetch_{COLORS[0].lower() if len(COLORS) == 1 else "all"}.mp4')
+TMP = OUT[:-4] + '.part.mp4'   # 녹화 중 파일. 모두 성공하면 OUT으로 바꿈
 CAM_HZ, SPEEDUP = 4, 4
 KR = {'RED': '빨강', 'BLUE': '파랑', 'YELLOW': '노랑', 'GREEN': '초록'}
 STAGE_KR = {'TO_ZONE': '구역으로 이동', 'ALIGN': '정렬·포크 넣기', 'LIFT': '들기', 'LEAVE_ZONE': '구역 벗어남·빈 팔레트 스폰',
@@ -67,7 +68,9 @@ def korean_font():
     for path in ('/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf', '/usr/share/fonts/truetype/nanum/NanumGothic.ttf'):
         if os.path.exists(path):
             return path
-    return None
+    # 나눔이 없으면 fontconfig가 아는 한글 글꼴 (예: README 2-1의 맑은 고딕)
+    found = subprocess.run(['fc-match', '-f', '%{file}', ':lang=ko'], capture_output=True, text=True).stdout
+    return found if found.endswith(('.ttf', '.ttc', '.otf')) and os.path.exists(found) else None
 
 
 def spawn_close(color):
@@ -143,7 +146,7 @@ def main():
                        font=font, fill=(120, 230, 120) if r and r.success else (240, 90, 90))
             frame = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
             if writer is None:
-                writer = cv2.VideoWriter(OUT, cv2.VideoWriter_fourcc(*'mp4v'), CAM_HZ * SPEEDUP,
+                writer = cv2.VideoWriter(TMP, cv2.VideoWriter_fourcc(*'mp4v'), CAM_HZ * SPEEDUP,
                                          (frame.shape[1], frame.shape[0]))
             writer.write(frame)
             frames += 1
@@ -161,12 +164,21 @@ def main():
         remove('demo_close')
         if not ok:
             break
-    writer.release()
+    if writer:
+        writer.release()
     remove('demo_top')
-    print(f"저장: {OUT}  ({frames}장, 실제 {time.time() - start:.0f}초 → 영상 {frames / (CAM_HZ * SPEEDUP):.0f}초)")
+    all_ok = all(ok for _, ok, _, _ in summary) and len(summary) == len(COLORS)
+    # 시연 영상은 오류 없이 끝난 실행만 남긴다 (실패하면 기존 영상도 그대로 둠)
+    if all_ok and writer:
+        os.replace(TMP, OUT)
+        print(f"저장: {OUT}  ({frames}장, 실제 {time.time() - start:.0f}초 → 영상 {frames / (CAM_HZ * SPEEDUP):.0f}초)")
+    else:
+        if os.path.exists(TMP):
+            os.remove(TMP)
+        print('실패한 반출이 있어 영상을 저장하지 않음')
     print('결과: ' + ', '.join(f"{KR[c]} {'✅' if ok else '❌'} {t:.0f}초" for c, ok, t, _ in summary))
     rclpy.shutdown()
-    return 0 if all(ok for _, ok, _, _ in summary) and len(summary) == len(COLORS) else 1
+    return 0 if all_ok else 1
 
 
 if __name__ == '__main__':
