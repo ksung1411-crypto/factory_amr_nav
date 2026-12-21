@@ -303,8 +303,17 @@ class FetchZoneServer(Node):
 
         # 7) 빠져나와 대기점으로
         self.feedback('RETURN')
-        self.drive_line(ob['pre_drop_x'], slot['y'], drop_heading, self.p('reverse_speed'), '후진')
+        # Back out along the unloading lane to the selected staging point.
+        # At pre_drop_x the forklift is still close to the delivered pallet
+        # when Nav2 starts to turn the forks toward standby.
+        self.drive_line(approach.pose.position.x, approach.pose.position.y,
+                        drop_heading, self.p('reverse_speed'), '출고장 정렬 지점까지 후진')
         sb = self.zone['standby']
+        entry = self.zone.get('standby_approach')
+        if entry is not None:
+            # Enter the standby lane from the northwest so the final
+            # correction to the parked heading stays within the turn budget.
+            self.nav_to(entry['x'], entry['y'], entry['yaw'], '대기점 진입')
         self.nav_to(sb['x'], sb['y'], sb['yaw'], '대기점')
         self.feedback('RETURN', done=True)
 

@@ -43,6 +43,8 @@ outbound:
 # 지게차 대기점 (시뮬레이션 시작 위치). 여기서 분류 셀로 가려면 횡단보도(x = −4.5)를 건넌다.
 # 실행 파일·AMCL 초기 위치·매핑 스크립트·지도 저장 스크립트가 모두 이 값을 읽는다.
 standby: {x: -8.0, y: -4.0, yaw: 0.0}
+# Approach from the northwest with the forks already pointing southeast.
+standby_approach: {x: -8.65, y: -3.0, yaw: -1.0}
 
 # 보행자 통로 (world 파일의 바닥 표시·사람 경로와 같은 값). 안전 모니터가 참고할 수 있음
 walkways:
