@@ -86,4 +86,25 @@
 
 제출물은 **전체 시연 영상, 시험별 통과 여부와 영상·로그 시각, 재실행 명령**으로 구성한다. 실제 장비를 적용할 때는 제조사 사양에 맞는 계량 장치와 안전 스캐너·안전 제어기를 사용하고, 현장 계량과 제동 시험으로 보호영역을 별도 검증한다. Gazebo의 질량과 감속·정지 설정은 모의 시험 조건으로 기록한다.
 
+## 5. 확인 기록
+
+### 2026-12-22 전방 카메라·관제 실행 확인 (가영, 1주차)
+
+`sim_nav.launch.py with_person:=true`로 실행했고 RTF는 0.998이었다. 빈도는 별도 구독 노드로 10초 동안 쟀다.
+
+| 토픽 | 구독 방식 | 빈도 | 설정 |
+|---|---|---|---|
+| Gazebo `/forklift/camera/image_raw` (브리지 전) | gz.transport | 9.7 Hz | 10 Hz |
+| `/forklift/camera/image_raw` | RELIABLE | 9.8 Hz | 10 Hz |
+| `/forklift/camera/image_raw` | BEST_EFFORT (`qos_profile_sensor_data`) | **1.7 Hz** | 10 Hz |
+| `/safety/pose_image` | BEST_EFFORT / RELIABLE | 0.6 / 0.9 Hz | – |
+| `/scan` | BEST_EFFORT | 9.5 Hz | 10 Hz |
+| `/safety/alert` | – | 수신됨 (`PERSON_NEAR`, 2.43 m) | – |
+
+- 관제 GUI는 실행된다. README대로 `.venv`를 켜야 PySide6를 찾는다.
+- 카메라 영상(640×480 rgb8, 약 900 KB)은 BEST_EFFORT로 받으면 대부분의 프레임이 빠진다. 조각 하나만 잃어도 프레임 전체를 버리기 때문으로 추정한다.
+  - `safety_monitor`가 카메라를 BEST_EFFORT로 받으므로, 사람 감지는 초당 2장 미만으로 돌고 있다.
+  - 성민에게 RELIABLE·depth 1로 바꿔 달라고 부탁했다(12/22). 바꾼 뒤 YOLO가 10 Hz를 따라가는지는 확인하지 않았다.
+- 관제 GUI(`ros_qt_bridge.py`)도 `/safety/pose_image`를 BEST_EFFORT로 받는다. 웹 관제의 web_video_server QoS와 함께 12/31 웹 뼈대 작업 때 확인한다.
+
 역할 분담 원본은 [ROLES.md](../ROLES.md)에서 관리한다.
