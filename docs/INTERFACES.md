@@ -130,3 +130,60 @@ float32 progress                # 0~1
 | 피드백 `DROP` 완료 | `outbound_free − 1` | 분류 관리자 |
 | `FetchZone` 성공 | 위 단계가 모두 끝난 상태 | — |
 | `FetchZone` 실패·취소 | `reserved = false`, 수량 유지 | 분류 관리자 |
+
+## 6. 지게차 확장 · 하중 (초안, 12/24 성민과 합의)
+
+> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트(가영)가 내보내는 토픽이다. 합의 전 초안이라 `factory_interfaces`에는 아직 넣지 않았다. 확정되면 아래 코드 블록을 그대로 옮긴다.
+
+### 6.1 메시지
+
+```
+# LoadState.msg — 하중 노드 → 속도 제한, 웹 관제
+std_msgs/Header header          # stamp = 이 판단을 낸 시각
+uint8 STATE_EMPTY=0             # 빈차: 포크에 붙은 팔레트 없음
+uint8 STATE_LOADED=1            # 적재: 팔레트가 붙었고 하중을 앎
+uint8 STATE_UNKNOWN=2           # 측정 불가: 붙었는데 하중을 모름, 또는 입력이 없음
+uint8 state
+string pallet                   # 붙은 팔레트 이름 (pallet_<색>_<세대>), 빈차면 ""
+float32 load_kg                 # [kg] 팔레트 질량 + 상자 질량 합. 빈차 0, 측정 불가 -1
+string reason                   # 측정 불가 사유 (화면 표시용), 그 외 ""
+```
+
+- 값이 유효한지는 `state != STATE_UNKNOWN`으로 본다. 유효 여부를 담는 필드는 따로 두지 않는다.
+- `distance`(`SafetyAlert`)와 같은 규칙으로, 모르는 값은 `-1`이다.
+
+### 6.2 토픽
+
+| 이름 | 타입 | 보내는 쪽 → 받는 쪽 | 발행 |
+|---|---|---|---|
+| `/forklift/load` | `LoadState` | 하중 노드 → 웹 관제·로그 | 2 Hz + 상태가 바뀔 때 즉시 |
+| `/forklift/limit/load` | `nav2_msgs/SpeedLimit` | 하중 노드 → 속도 제한 합치기(성민) | 2 Hz + 상태가 바뀔 때 즉시 |
+
+- 혼자 시험할 때는 `/forklift/limit/load`를 `/speed_limit`으로 remap해서 Nav2에 직접 연결한다(D-129).
+- 속도 제한 타입은 기존 `/speed_limit`과 같은 `SpeedLimit`이다. 받는 쪽은 형식 변환 없이 낮은 값만 고르면 된다. Nav2 규칙대로 `percentage = true`이고, `speed_limit = 0`은 제한 없음이다. 합칠 때 0을 가장 낮은 값으로 고르지 않도록 주의한다.
+
+### 6.3 상태 판단
+
+| 상태 | 조건 | `load_kg` |
+|---|---|---|
+| 빈차 | `/forklift/pallet/*/state`에 `attached`인 팔레트가 없음 | 0 |
+| 적재 | `attached`인 팔레트가 하나 있고, 들기 직전 `pallet_weights`의 `total_kg`와 팔레트 질량(SDF)을 모두 앎 | 팔레트 질량 + `total_kg` |
+| 측정 불가 | `attached`인데 `total_kg`가 `null`, 그 팔레트 색이 `pallet_weights`에 없음, 팔레트 질량을 모름, `attached`가 둘 이상, 시작 후 붙음 상태를 아직 못 받음 | -1 |
+
+- 운반 중에는 들기 직전 값을 그대로 유지한다. 들고 나면 `pallet_weights`에서 그 색이 0으로 바뀌기 때문이다(5장 `LIFT` 완료).
+- 붙음 상태는 바뀔 때만 발행되므로, 시간이 지났다고 값을 만료시키지 않는다.
+
+### 6.4 만료 (받는 쪽 규칙)
+
+- 받는 쪽은 마지막 메시지의 `header.stamp`가 **1초**(발행 주기의 2배)보다 오래되면 하중 노드가 멈춘 것으로 보고 `측정 불가`로 처리한다.
+- 웹 관제는 이때 "하중 수신 끊김"을 표시한다. `reason`으로 오는 측정 불가와 구분하기 위해서다.
+
+### 6.5 상태별 속도 제한 (제안값, 12/24 확정)
+
+| 상태 | `/forklift/limit/load` | 이유 |
+|---|---|---|
+| 빈차 | 0 (제한 없음) | |
+| 적재 | 60 % | 운반 중 상자 미끄러짐 방지 |
+| 측정 불가 | 40 % | 무게를 모르면 가장 무거운 경우로 본다 |
+
+- 하중(kg)에 따라 단계를 나눌지는 1/4 시험에서 상자 미끄러짐을 잰 뒤 정한다.
