@@ -21,6 +21,7 @@ setup(
         'console_scripts': [
             'pallet_spawner = forklift_mission.pallet_spawner:main',
             'scan_self_filter = forklift_mission.scan_self_filter:main',
+            'sim_map_transform = forklift_mission.sim_map_transform:main',
             'fetch_zone_server = forklift_mission.fetch_zone_server:main',
         ],
     },

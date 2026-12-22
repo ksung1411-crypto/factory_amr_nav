@@ -39,7 +39,8 @@ from geometry_msgs.msg import PoseStamped, Twist
 from gz.msgs10.pose_v_pb2 import Pose_V
 from gz.transport13 import Node as GzNode
 from gz.transport13 import SubscribeOptions
-from nav2_msgs.action import ComputePathToPose, NavigateToPose
+from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
+from nav_msgs.msg import Path
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -138,6 +139,7 @@ class FetchZoneServer(Node):
         self.create_subscription(Bool, '/e_stop', lambda m: self.halt.__setitem__('e_stop', m.data), LATCHED,
                                  callback_group=cb)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
+        self.path_follower = ActionClient(self, FollowPath, 'follow_path', callback_group=cb)
         self.planner = ActionClient(self, ComputePathToPose, 'compute_path_to_pose', callback_group=cb)
         self.nav_tree = os.path.join(get_package_share_directory('forklift_mission'), 'config',
                                      'short_route.xml')
@@ -293,13 +295,22 @@ class FetchZoneServer(Node):
         # Keep the existing clear approach corridor. Pick the reachable free
         # slot with the shortest costmap-checked route from the loaded forklift.
         slot_i, slot, approach = self.nearest_outbound_slot(drop_heading)
+        entry = slot.get('approach_entry')
+        if entry is not None:
+            # Enter from the east so the westward staging goal stays ahead.
+            self.nav_to(entry['x'], entry['y'], entry['yaw'],
+                        f'출고장 O{slot_i + 1} 동쪽 진입', waypoint_handoff_deg=25.0,
+                        waypoint_handoff_distance=0.30)
         approach_via = slot.get('approach_via')
         if approach_via is not None:
             # Align the loaded forks before entering the shorter unloading lane.
             self.nav_to(approach_via['x'], approach_via['y'], drop_heading,
-                        f'출고장 O{slot_i + 1} 접근 방향 정렬', waypoint_handoff_deg=25.0)
+                        f'출고장 O{slot_i + 1} 접근 방향 정렬',
+                        waypoint_handoff_deg=25.0, waypoint_handoff_distance=0.35)
         self.nav_to(approach.pose.position.x, approach.pose.position.y,
-                    drop_heading, f'출고장 O{slot_i + 1} 정렬 전', outbound_handoff=True)
+                    drop_heading, f'출고장 O{slot_i + 1} 정렬 전', outbound_handoff=True,
+                    straight_start=(approach_via['x'], approach.pose.position.y)
+                    if approach_via is not None else None)
 
         # 6) 들어가서 내려놓기
         self.feedback('DROP')
@@ -320,10 +331,24 @@ class FetchZoneServer(Node):
         vias = zone.get('pickup_via', [])
         if isinstance(vias, dict):
             vias = [vias]
+        previous = None
         for via in vias:
             # Each waypoint hands off to another collision-checked Nav2 leg.
+            straight_start = None
+            if via.get('straight_from_standby'):
+                standby = self.zone['standby']
+                rx, ry, ryaw = self.pose(self.robot)
+                # A fetch requested away from standby should use ordinary Nav2 planning.
+                if (math.hypot(rx - standby['x'], ry - standby['y']) < 0.30
+                        and abs(wrap(ryaw - standby['yaw'])) < math.radians(15)):
+                    straight_start = (standby['x'], standby['y'])
+            elif via.get('straight_from_previous') and previous is not None:
+                straight_start = (previous['x'], previous['y'])
             self.nav_to(via['x'], via['y'], via['yaw'], f'{color} 통로 진입',
-                        waypoint_handoff_deg=12.0)
+                        waypoint_handoff_deg=via.get('handoff_deg', 12.0),
+                        waypoint_handoff_distance=via.get('handoff_distance', 0.20),
+                        straight_start=straight_start)
+            previous = via
         pre = zone['pre_dock']
         self.nav_to(pre['x'], pre['y'], pre['yaw'], f'{color} 진입 직전',
                     pickup_handoff=color == 'BLUE')
@@ -335,6 +360,29 @@ class FetchZoneServer(Node):
             self.nav_to(via['x'], via['y'], via['yaw'], '출고장 복귀 경유점',
                         waypoint_handoff_deg=20.0)
         sb = self.zone['standby']
+        reverse_start = slot.get('standby_reverse_start')
+        if reverse_start is not None:
+            x, y = reverse_start['x'], reverse_start['y']
+            heading = sb['yaw']
+            radius = x - via['x']
+            arc_y = y + radius
+            # Follow a forward curve onto the parking line with no in-place turn.
+            # The forks already face east when the forklift reverses west.
+            poses = [self.nav_pose(via['x'], via['y'], -math.pi / 2),
+                     self.nav_pose(via['x'], arc_y, -math.pi / 2)]
+            for step in range(1, 26):
+                angle = math.pi * step / 50
+                poses.append(self.nav_pose(x - radius * math.cos(angle),
+                                           arc_y - radius * math.sin(angle), angle - math.pi / 2))
+            self.nav_to(x, y, heading, '대기점 후진선 전진 진입', fixed_poses=poses,
+                        waypoint_handoff_deg=8.0, waypoint_handoff_distance=0.12)
+            self.drive_line(sb['x'], sb['y'], heading, self.p('reverse_speed'), '대기점 후진')
+            rx, ry, ryaw = self.pose(self.robot)
+            error = math.hypot(rx - sb['x'], ry - sb['y'])
+            if error > 0.15 or abs(wrap(ryaw - sb['yaw'])) > math.radians(8):
+                raise Aborted(f'대기점 후진 정렬 오차 {error:.2f} m')
+            self.get_logger().info(f'대기점 후진 복귀 완료: 중심 오차 {error * 100:.1f} cm')
+            return
         entry = self.zone.get('standby_approach')
         if entry is not None:
             # Enter the standby lane from the northwest so the final
@@ -401,14 +449,23 @@ class FetchZoneServer(Node):
         pre_x = self.zone['outbound']['pre_drop_x']
         candidates = []
         for i, slot in self.free_outbound_slots():
+            entry = slot.get('approach_entry')
             via = slot.get('approach_via')
-            start = self.nav_pose(via['x'], via['y'], heading) if via is not None else None
+            stages = []
+            if entry is not None:
+                stages.append(self.nav_pose(entry['x'], entry['y'], entry['yaw']))
+            if via is not None:
+                stages.append(self.nav_pose(via['x'], via['y'], heading))
             via_length = 0.0
-            if start is not None:
-                first_leg = self.plan_outbound_leg(start)
-                if not first_leg:
-                    continue
-                via_length = self.outbound_path_length(first_leg)
+            start = None
+            for stage in stages:
+                leg = self.plan_outbound_leg(stage, start)
+                if not leg:
+                    break
+                via_length += self.outbound_path_length(leg)
+                start = stage
+            if stages and start is not stages[-1]:
+                continue
             # Validate the unloading direction on the leg the forklift will drive.
             for offset in (1.2, 1.5, 1.8):
                 approach = self.nav_pose(pre_x - offset * math.cos(heading),
@@ -659,7 +716,8 @@ class FetchZoneServer(Node):
         return pose
 
     def nav_to(self, x, y, yaw, what, outbound_handoff=False, pickup_handoff=False,
-               waypoint_handoff_deg=None):
+               waypoint_handoff_deg=None, waypoint_handoff_distance=0.20,
+               straight_start=None, fixed_poses=None):
         """Nav2로 (x, y, yaw)까지. 안전 정지·비상정지가 켜지면 목표를 취소하고 기다렸다가 같은 목표를 다시 보낸다
         (Nav2는 멈춘 채 10초가 지나면 '진행 없음'으로 실패하고 복구 동작을 하므로 그냥 두지 않음)."""
         if pickup_handoff:
@@ -669,10 +727,23 @@ class FetchZoneServer(Node):
                     and abs(wrap(yaw - ryaw)) < math.radians(10)):
                 self.get_logger().info(f'{what}: 실제 위치가 이미 진입점 허용 범위 내')
                 return
-        if not self.nav.wait_for_server(timeout_sec=10.0):
+        client = self.nav
+        if straight_start is None and fixed_poses is None:
+            # Replan with one obstacle-map refresh and no recovery motion.
+            goal = NavigateToPose.Goal(pose=self.nav_pose(x, y, yaw), behavior_tree=self.nav_tree)
+        else:
+            # Let the Nav2 controller check obstacles on the prescribed path.
+            client = self.path_follower
+            poses = fixed_poses
+            if poses is None:
+                sx, sy = straight_start
+                steps = max(1, math.ceil(math.hypot(x - sx, y - sy) / 0.05))
+                poses = [self.nav_pose(sx + (x - sx) * i / steps, sy + (y - sy) * i / steps, yaw)
+                         for i in range(steps + 1)]
+            path = Path(header=poses[0].header, poses=poses)
+            goal = FollowPath.Goal(path=path, controller_id='FollowPath')
+        if not client.wait_for_server(timeout_sec=10.0):
             raise Aborted('Nav2 주행 서버가 없음')
-        # Replan with one obstacle-map refresh and no recovery motion.
-        goal = NavigateToPose.Goal(pose=self.nav_pose(x, y, yaw), behavior_tree=self.nav_tree)
         t0 = time.monotonic()
         resumed = False
         turn_budget = NavTurnBudget(self.pose(self.robot))
@@ -686,7 +757,7 @@ class FetchZoneServer(Node):
                     self.get_logger().info(f'{what}: 이미 목표 {math.hypot(rx - x, ry - y) * 100:.0f} cm 앞 → 방향만 맞춤')
                     self.rotate_to(yaw)
                     return
-            send = self.nav.send_goal_async(goal)
+            send = client.send_goal_async(goal)
             ts = time.monotonic()
             while not send.done():
                 if time.monotonic() - ts > 10.0:
@@ -740,7 +811,8 @@ class FetchZoneServer(Node):
                                  and ry >= y - 0.08 and angle < math.radians(20))
                     outbound_ok = outbound_handoff and distance < 0.70 and angle < math.radians(30)
                     # These waypoints lead to another checked Nav2 segment.
-                    waypoint_ok = (waypoint_handoff_deg is not None and distance < 0.20
+                    waypoint_ok = (waypoint_handoff_deg is not None
+                                   and distance < waypoint_handoff_distance
                                    and angle < math.radians(waypoint_handoff_deg))
                     if pickup_ok or outbound_ok or waypoint_ok:
                         handle.cancel_goal_async()

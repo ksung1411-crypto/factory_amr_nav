@@ -120,14 +120,21 @@ def make_params(context, *args, **kwargs):
         p['inflation_layer']['inflation_radius'] = cfg['inflation_radius']
 
     # 지게차: collision_monitor는 자기 외곽(포크·실은 팔레트) 점을 지운 라이다를 씀 (scan_self_filter)
-    # 실은 팔레트가 '외곽 안 장애물'로 보여 멈추는 문제. 코스트맵·AMCL은 원래 /scan 그대로
+    # AMCL, 전역 코스트맵, 로컬 장애물 지우기는 원본 /scan을 유지한다.
     if LaunchConfiguration('robot').perform(context) == 'forklift':
+        if LaunchConfiguration('slam').perform(context).lower() == 'false':
+            # Factory Gazebo poses own map -> odom. AMCL still reports diagnostic poses.
+            params['amcl']['ros__parameters']['tf_broadcast'] = False
         cm = params['collision_monitor']['ros__parameters']
         for src in cm.get('observation_sources', []):
             if cm.get(src, {}).get('type', 'scan') == 'scan':
                 cm[src]['topic'] = 'scan_filtered'
         # 지게차: Nav2 출력은 twist_mux를 거친다 (반출 미션·비상정지와 우선순위 정리, D-119)
         cm['cmd_vel_out_topic'] = 'cmd_vel_drive'
+        voxel = params['local_costmap']['local_costmap']['ros__parameters']['voxel_layer']
+        voxel['observation_sources'] = 'scan self_filtered_marking'
+        voxel['self_filtered_marking'] = dict(voxel['scan'], topic='/scan_nav_marking', clearing=False)
+        voxel['scan']['marking'] = False
 
     tmp = tempfile.NamedTemporaryFile('w', prefix=f'nav2_{size}_', suffix='.yaml', delete=False)
     yaml.safe_dump(params, tmp, sort_keys=False)
@@ -192,7 +199,8 @@ def forklift_actions(context, params_file, standby):
         # use_sim_time은 켜지 않음: /clock(1000 Hz)마다 Python 실행기가 깨어나 CPU 1코어를 씀 (2026-12-02 측정)
         Node(package='forklift_mission', executable='pallet_spawner', output='screen'),
         # 라이다 자기 제거: 외곽 안 점을 지운 /scan_filtered → collision_monitor (sim time 안 씀)
-        Node(package='forklift_mission', executable='scan_self_filter', output='screen'),
+        Node(package='forklift_mission', executable='scan_self_filter', output='screen',
+             parameters=[{'sim_costmap_marking': True}]),
         # 반출 미션 서버 /forklift/fetch_zone (sim time 안 씀, Gazebo 위치는 gz.transport로)
         # 직진 동작은 cmd_vel_mission → twist_mux, 안전 정지·비상정지 때 일시 정지(PAUSED_SAFETY)
         Node(package='forklift_mission', executable='fetch_zone_server', output='screen'),
@@ -203,6 +211,9 @@ def forklift_actions(context, params_file, standby):
         # 마지막 관문: Gazebo로 가는 cmd_vel은 여기서만. 비상정지·안전 정지·입력 끊김이면 0 (sim time 안 씀)
         Node(package='safety_monitor', executable='cmd_vel_gate', output='screen'),
     ]
+    if lc('slam').lower() == 'false':
+        actions.append(Node(package='forklift_mission', executable='sim_map_transform',
+                            parameters=[{'use_sim_time': True}], output='screen'))
     if lc('safety').lower() == 'true':
         py = venv_python()
         if py is None:

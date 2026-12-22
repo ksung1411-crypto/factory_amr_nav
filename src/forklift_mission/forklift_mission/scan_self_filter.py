@@ -4,7 +4,7 @@
   팔레트를 포크에 실으면 팔레트 받침이 라이다(차체 앞 아래 0.15 m)에 0.25 ~ 0.6 m로 보인다.
   Nav2 collision_monitor는 "외곽 안 장애물 = 이미 부딪힘"으로 보고 속도를 0으로 만든다 → 싣고 나면 못 움직임.
   외곽 안의 점은 자기 몸이거나 실은 짐이므로 지워도 된다 (외곽 안에 진짜 장애물이 있으면 이미 닿은 것).
-  코스트맵은 원래 외곽 안 칸을 지우므로(footprint clearing) collision_monitor만 이 토픽을 쓴다.
+  시뮬레이션 코스트맵에는 차체 앞 모서리의 좁은 반사 구간만 제거한 별도 스캔을 제공한다.
 
   /scan  (sensor_msgs/LaserScan, 프레임 base_scan)  →  /scan_filtered (외곽 안 점은 inf)
 
@@ -30,6 +30,7 @@ class ScanSelfFilter(Node):
         self.declare_parameter('box_half_width', 0.30)
         self.declare_parameter('margin', 0.02)
         self.declare_parameter('lidar_x', 0.37)        # base_link에서 라이다까지 (scan_joint)
+        self.declare_parameter('sim_costmap_marking', False)
         p = lambda n: self.get_parameter(n).value       # noqa: E731
         m = p('margin')
         self.x0, self.x1 = p('box_x_min') - m, p('box_x_max') + m
@@ -37,6 +38,10 @@ class ScanSelfFilter(Node):
         self.lx = p('lidar_x')
         self._cos_sin = None
         self.pub = self.create_publisher(LaserScan, 'scan_filtered', qos_profile_sensor_data)
+        self.marking_pub = (
+            self.create_publisher(LaserScan, 'scan_nav_marking', qos_profile_sensor_data)
+            if p('sim_costmap_marking') else None
+        )
         self.create_subscription(LaserScan, 'scan', self.on_scan, qos_profile_sensor_data)
 
     def on_scan(self, msg: LaserScan):
@@ -45,13 +50,21 @@ class ScanSelfFilter(Node):
             self._cos_sin = [(math.cos(msg.angle_min + i * msg.angle_increment),
                               math.sin(msg.angle_min + i * msg.angle_increment)) for i in range(n)]
         out = list(msg.ranges)
+        marking = out.copy() if self.marking_pub is not None else None
         for i, r in enumerate(out):
             if not math.isfinite(r):
                 continue
             c, s = self._cos_sin[i]
             bx, by = self.lx + r * c, r * s
+            # The empty simulated forklift reflects at x≈0.35 and |y|≈0.28 m.
+            # Remove only those two patches from marking. Raw clearing stays separate.
+            if marking is not None and 0.34 <= bx <= 0.36 and 0.25 <= abs(by) <= 0.31:
+                marking[i] = math.nan
             if self.x0 <= bx <= self.x1 and -self.hw <= by <= self.hw:
                 out[i] = math.inf
+        if marking is not None:
+            msg.ranges = marking
+            self.marking_pub.publish(msg)
         msg.ranges = out
         self.pub.publish(msg)
 
