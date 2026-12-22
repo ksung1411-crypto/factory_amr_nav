@@ -43,10 +43,23 @@ D-129에서 웹 관제 뼈대는 가영이 만들고, 1/6에 성민의 사람 �
 - 사람 감지 패널 담당: A에서는 JS 구독만 하면 되므로 어느 쪽이 맡아도 서버는 안 고친다.
 - 포트: rosbridge `9090`, web_video_server `8080`, 페이지는 정적 파일로 제공한다.
 
-**다음 확인 (12/23)**
+**시험 결과 (12/22)**
 
-- apt 설치 후 `/safety/pose_image`를 MJPEG로 열어 지연과 CPU 사용량을 본다.
-- roslibjs로 `/safety/alert`(`SafetyAlert`)를 받아 본다.
+같은 크기의 가짜 데이터로 시험했다. 영상은 640×480 rgb8 10 Hz, 경보는 `SafetyAlert` 1 Hz이고, 시뮬레이션은 띄우지 않았다. 영상은 JPEG 압축이 가장 안 되는 노이즈 화면이다. 브라우저 대신 Python으로 만든 WebSocket·HTTP 클라이언트로 받았다.
+
+| 경로 | 결과 | CPU |
+|---|---|---|
+| `/safety/pose_image` → web_video_server MJPEG (quality 80) | 10초 동안 100프레임(10 Hz 유지), 프레임당 약 120 KB | web_video_server 약 3% |
+| `/safety/alert` → rosbridge | 자체 메시지 그대로 수신(한국어 `message` 포함), 지연 0.7~2.0 ms | – |
+| `/safety/pose_image` → rosbridge (raw, 비교용) | 프레임당 약 1.2 MB, **1.9 Hz**밖에 안 나오고 지연 32~72 ms | rosbridge 약 9% |
+
+영상은 web_video_server, 상태값은 rosbridge로 나누는 방식이 맞는다는 것을 확인했다.
+
+**남은 확인**
+
+- 두 서버 모두 기본값으로 `0.0.0.0`(모든 네트워크)에서 대기한다. `factory_web` launch 파일에서 `localhost`에만 열리도록 설정한다.
+- 브라우저(roslibjs)에서 직접 받는 확인은 웹 뼈대를 만들 때(12/31) 한다.
+- 실제 Gazebo 카메라 영상으로는 1/4 단독 시험 때 다시 잰다.
 
 **관련 문서**
 
