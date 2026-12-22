@@ -12,8 +12,9 @@ pallets:
     center: {x: 0.0, y: 0.65, yaw: 1.5708}      # P1, 로봇 왼쪽
     pre_dock: {x: 0.0, y: 4.3, yaw: -1.5708}    # 왼쪽 통로에서 −y 방향으로 진입. 2.6이면 포크 끝이 컨베이어에 닿음 → 3.8 (12-01) → 방을 넓혀 4.3 (회전 여유 0.27 → 0.72 m, 12-02 D-118)
     pickup_via:
-      - {x: -6.35, y: -4.0, yaw: 0.0}  # 대기점에서 동쪽으로 나와 서쪽 벽과 거리를 확보
-      - {x: -4.0, y: 4.05, yaw: 1.5708} # 북쪽을 향해 통로에 도달한 뒤 다음 주행에서 동쪽으로 전환
+      - {x: -5.35, y: -4.0, yaw: 0.0, straight_from_standby: true}  # 하역장으로 돌지 않고 대기점에서 동쪽으로 직진
+      - {x: -5.35, y: 0.25, yaw: 1.5708, handoff_deg: 25.0, handoff_distance: 0.30, straight_from_previous: true} # 왼쪽으로 꺾어 통로 중앙을 따라 북쪽으로 이동
+      - {x: -5.35, y: 3.5, yaw: 1.5708, handoff_deg: 35.0, straight_from_previous: true}  # 같은 통로를 유지하며 분류 셀 북쪽으로 진입
       - {x: -0.85, y: 4.3, yaw: 0.0}   # 정렬점 직전까지 같은 통로 중심선을 유지
     aisle: left
   YELLOW:
@@ -40,11 +41,14 @@ outbound:
     - x: -8.3
       y: 1.5
       yaw: 0.0
-      # Align west in the open aisle before approaching the unloading line.
+      # Reach the unloading line from the north, then turn west in the open aisle.
+      approach_entry: {x: -2.5, y: 1.5, yaw: -1.5708}
       approach_via: {x: -3.55, y: 1.5}
       # Use the aisle east of O1 before turning toward standby.
       return_backout_x: -5.4
-      return_via: {x: -5.45, y: -2.75, yaw: 3.141592653589793}
+      return_via: {x: -5.45, y: -2.75, yaw: -1.5707963267948966}
+      # Drive farther south, then curve east onto the standby line for a straight reverse.
+      standby_reverse_start: {x: -4.65, y: -4.0}
     - {x: -8.3, y: 0.5, yaw: 0.0}
     - {x: -8.3, y: -0.5, yaw: 0.0}
     - {x: -8.3, y: -1.5, yaw: 0.0}
