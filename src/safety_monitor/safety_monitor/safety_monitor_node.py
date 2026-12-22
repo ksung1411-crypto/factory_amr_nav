@@ -129,7 +129,9 @@ class SafetyMonitor(Node):
         self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
         self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
         self.img_pub = self.create_publisher(Image, '/safety/pose_image', 2)
-        self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, qos_profile_sensor_data)
+        # 큰 RGB 프레임은 안정적으로 받고, 추론 대기열에는 최신 프레임만 둔다.
+        camera_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, camera_qos)
         self.create_subscription(LaserScan, p('scan_topic'), lambda m: setattr(self, 'scan', m), qos_profile_sensor_data)
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
         self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
