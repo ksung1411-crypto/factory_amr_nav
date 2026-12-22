@@ -41,6 +41,10 @@ D-129에서 웹 관제 뼈대는 가영이 만들고, 1/6에 성민의 사람 �
 **12/24에 함께 정할 것**
 
 - 사람 감지 패널 담당: A에서는 JS 구독만 하면 되므로 어느 쪽이 맡아도 서버는 안 고친다.
+- 파일 나누기 (제안): 패널마다 파일을 따로 두고 각자 자기 파일만 고친다.
+  - 가영: 뼈대 `factory_web/www/index.html`, `factory_web/www/panels/load.js`
+  - 성민이 패널을 맡으면: `factory_web/www/panels/person.js`
+  - 새 패널은 `index.html`에 `<script>` 한 줄로 붙인다. 이 한 줄만 고칠 때는 상대에게 알린다.
 - 포트: rosbridge `9090`, web_video_server `8080`, 페이지는 정적 파일로 제공한다.
 
 **시험 결과 (12/22)**
