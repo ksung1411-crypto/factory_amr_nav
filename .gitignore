@@ -11,6 +11,9 @@ experiments/d106/carton_defects/*
 !experiments/d106/carton_defects/train_yolo.ipynb
 !experiments/d106/carton_defects/overhead_vision_hsv.ipynb
 !experiments/d106/carton_defects/D106_vision_model_selection.ipynb
+!experiments/forklift_slip/
+experiments/forklift_slip/*
+!experiments/forklift_slip/slip_record.py
 
 # colcon (ROS 2)
 build/
