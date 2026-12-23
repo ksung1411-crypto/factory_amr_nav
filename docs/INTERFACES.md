@@ -159,6 +159,7 @@ string reason                   # 측정 불가 사유 (화면 표시용), 그 �
 | `/forklift/load` | `LoadState` | 하중 노드 → 웹 관제·로그 | 2 Hz + 상태가 바뀔 때 즉시 |
 | `/forklift/limit/load` | `nav2_msgs/SpeedLimit` | 하중 노드 → 속도 제한 합치기(성민) | 2 Hz + 상태가 바뀔 때 즉시 |
 
+- QoS는 두 토픽 모두 `RELIABLE`, `VOLATILE`, depth 1이다. 2 Hz로 계속 보내므로 늦게 켠 쪽도 0.5초 안에 받는다. 받는 쪽도 `RELIABLE`로 구독한다(BEST_EFFORT 발행은 하지 않음).
 - 혼자 시험할 때는 `/forklift/limit/load`를 `/speed_limit`으로 remap해서 Nav2에 직접 연결한다(D-129).
 - 속도 제한 타입은 기존 `/speed_limit`과 같은 `SpeedLimit`이다. Nav2 규칙대로 `percentage = true`이고, `speed_limit = 0`은 **제한 없음**이다.
 - 퍼센트의 기준은 Nav2 최고 속도 `desired_linear_vel` = 1.0 m/s다(`nav2_params.yaml`). 예를 들어 60 %는 0.6 m/s다.
@@ -183,9 +184,12 @@ string reason                   # 측정 불가 사유 (화면 표시용), 그 �
 |---|---|---|
 | 빈차 | `/forklift/pallet/*/state`에 `attached`인 팔레트가 없음 | 0 |
 | 적재 | `attached`인 팔레트가 하나 있고, 들기 직전 `pallet_weights`의 `total_kg`와 팔레트 질량(SDF)을 모두 앎 | 팔레트 질량 + `total_kg` |
-| 측정 불가 | `attached`인데 `total_kg`가 `null`, 그 팔레트 색이 `pallet_weights`에 없음, 팔레트 질량을 모름, `attached`가 둘 이상, 시작 후 붙음 상태를 아직 못 받음 | -1 |
+| 측정 불가 | `attached`인데 `total_kg`가 `null`, `pallet_weights`에 `model`이 그 팔레트인 색이 없음(`pallet_weights` 자체가 없는 `forklift_only` 포함), 팔레트 질량을 모름, 실은 팔레트가 둘 이상(아래), 시작 후 붙음 상태를 아직 모름 | -1 |
 
-- 운반 중에는 들기 직전 값을 그대로 유지한다. 들고 나면 `pallet_weights`에서 그 색이 0으로 바뀌기 때문이다(5장 `LIFT` 완료).
+- **들기 직전 값 저장**: 팔레트가 `attached`로 바뀌는 순간, `pallet_weights`에서 `model`이 **그 팔레트 이름과 같은** 항목의 `total_kg`를 저장하고 운반 내내 쓴다. 색으로 찾지 않는다.
+  - 이유: 운반 중(`LEAVE_ZONE` 뒤)에는 그 색의 `model`이 새 빈 팔레트로 바뀌는데, `total_kg`는 하역이 확인될 때(`RETURN` 중 또는 반출 종료)까지 이전 값으로 남는다(`clear_dispatched_inventory`). 운반 중에 다시 읽으면 빈 팔레트에 이전 무게가 붙는다.
+- **새 팔레트의 자동 부착은 무시**: `LEAVE_ZONE`에서 스포너가 빈 팔레트를 만들면 그 팔레트가 지게차에 잠깐 붙었다가 떼어진다(D-107 규칙 2, 스포너 `detach_timeout` 2초). 이미 실은 팔레트가 있을 때 새로 붙은 팔레트는 **3초 동안** 무시하고 상태를 유지한다. 3초가 지나도 붙어 있으면 스포너가 떼기에 실패한 것이므로 `측정 불가`로 바꾼다(`reason`: "팔레트 2개 부착").
+- **시작할 때**: 붙음 상태는 바뀔 때만 발행되고 저장되지 않는다(TRANSIENT_LOCAL 아님). 시뮬레이션과 같은 launch로 켜면 시작 정리(스포너의 자동 부착 → 떼기)를 받아서 바로 빈차가 된다. 실행 중에 하중 노드만 다시 켜면 다음 변화까지 `측정 불가`로 둔다(`reason`: "붙음 상태 대기"). 스포너처럼 Gazebo 위치로 포크 위 팔레트를 찾는 복원은 필요해지면 추가한다.
 - 붙음 상태는 바뀔 때만 발행되므로, 시간이 지났다고 값을 만료시키지 않는다.
 
 ### 6.4 만료 (받는 쪽 규칙)
@@ -210,3 +214,15 @@ string reason                   # 측정 불가 사유 (화면 표시용), 그 �
   - 직진 구간에도 제한을 걸려면 `cmd_vel_gate`에서 `퍼센트 × 1.0 m/s`를 상한으로 자르면 된다(성민 파일). 걸지 말지는 12/24에 정한다.
 
 - 하중(kg)에 따라 단계를 나눌지는 1/4 시험에서 상자 미끄러짐을 잰 뒤 정한다.
+
+### 6.6 12/24에 정할 것
+
+| 항목 | 초안 | 정할 사람 |
+|---|---|---|
+| 토픽 이름·메시지 | `/forklift/load`(`LoadState`), `/forklift/limit/load`(`SpeedLimit`, 퍼센트) | 함께 |
+| `SpeedLimit = 0`의 뜻 | Nav2와 같이 **제한 없음**. 정지는 제한 토픽이 아니라 `/safety/stop`으로만 | 함께 |
+| 만료 | 받는 쪽 수신 시각 기준 1초, 만료 = `측정 불가` 제한(40 %) | 함께 |
+| 상태별 제한값 | 빈차 0, 적재 60 %, 측정 불가 40 % (6.5) | 함께 |
+| 제한 합치기 위치 | `cmd_vel_gate`(6.2 표) | 성민 |
+| 반출 직진 구간에도 제한 적용 | 지금은 직진 속도가 0.10~0.30 m/s라 40 %보다 느림 → 적용하지 않아도 됨 | 성민 |
+| 5장 표 고치기 | 5장은 `LIFT` 완료 때 재고가 0이 된다고 적혀 있지만, 코드는 하역 확인 뒤(`clear_dispatched_inventory`)에 0으로 만든다. 문서를 코드에 맞출지 확인 | 성민 (`sorting_vision` 주인) |
