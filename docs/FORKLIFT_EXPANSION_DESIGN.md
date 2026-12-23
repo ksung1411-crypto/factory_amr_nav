@@ -107,4 +107,36 @@
   - 성민에게 RELIABLE·depth 1로 바꿔 달라고 부탁했다(12/22). 바꾼 뒤 YOLO가 10 Hz를 따라가는지는 확인하지 않았다.
 - 관제 GUI(`ros_qt_bridge.py`)도 `/safety/pose_image`를 BEST_EFFORT로 받는다. 웹 관제의 web_video_server QoS와 함께 12/31 웹 뼈대 작업 때 확인한다.
 
+### 2026-12-23 상자 미끄러짐·운반 중 하중값 확인 (가영, 1주차)
+
+**Gazebo 충돌 원인.** `sim.launch.py`와 `sorting_only.launch.py`가 로봇팔 컨트롤러를 로드하는 순간 `ODE INTERNAL ERROR`로 꺼졌다(13회 중 13회, 12/21 코드 `80820e1`로도 같음).
+
+- 원점의 받침대 모형 `arm_pedestal`(높이 0.5 m, 충돌 있음, `factory.sdf.xacro`)과 같은 자리(z = 0)에 로봇팔이 생성된다. 컨트롤러가 켜지는 시뮬 약 2초에 관절값이 1e20 → NaN으로 발산했다.
+- `integrated_factory.launch.py`는 받침대를 기본으로 지우지만(`pedestal_collision:=false`, `8ffb895`), `factory_bringup` 경로에는 이 처리가 없다.
+- Gazebo가 뜨자마자 `arm_pedestal`을 지우면(`gz service -s /world/factory/remove ...`) 정상으로 뜬다. 정식 수정은 성민에게 부탁했다(12/23).
+
+**반출과 미끄러짐.** 받침대를 지운 `sim.launch.py gui:=false`(보행자 끔)에서 파랑 1회 반출이 `DONE`까지 완료됐다. 기록과 계산은 `experiments/forklift_slip/slip_record.py`로 했다.
+
+| 항목 | 결과 |
+|---|---|
+| 실은 짐 | 상자 7개(각 1 kg), `total_kg` 7.0 |
+| 미끄러짐 (팔레트 기준, 들기 직전 → 출고장 하역 뒤) | 0.6~1.0 mm, **최대 1.0 mm** |
+| 높이·회전 변화 | 0 mm, 0° |
+| 반출 시간 | 예약 09:30:52 → `DONE` 09:40:01 |
+
+- 1회 시험이고 RTF는 0.1~0.4였다(다른 작업과 CPU를 나눠 씀). 반출 미끄러짐의 합격 기준은 아직 없다.
+
+**운반 중 `pallet_weights` (파랑).** 하중 계산 방식(`INTERFACES.md` 6.3)의 근거다.
+
+| 시점 | `count` | `model` | `total_kg` |
+|---|---|---|---|
+| 들기 전 | 7 | `pallet_blue_0` | 7.0 |
+| 들기 직후 | 7 | 없음 | 7.0 |
+| 구역을 벗어난 뒤 | 7 | `pallet_blue_1` (새 빈 팔레트) | 7.0 |
+| 반출 끝 (`DONE`) | 0 | `pallet_blue_1` | 0 |
+
+- 운반 중에는 새 빈 팔레트 이름에 이전 무게가 붙는다. 그래서 하중 노드는 들기 직전에 `model`이 실은 팔레트와 같은 항목의 무게를 저장해야 한다.
+
+**사람 감지 수신율 (QoS 수정 `6f560c4` 뒤, 같은 실행).** 카메라 2.7 Hz 중 `/safety/pose_image` 2.4 Hz로, 받은 영상의 약 89 %를 처리했다(12/22에는 약 9 %). RTF가 낮아 절대값은 낮으므로 실시간에 가까운 실행에서 다시 잰다.
+
 역할 분담 원본은 [ROLES.md](../ROLES.md)에서 관리한다.
