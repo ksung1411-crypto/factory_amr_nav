@@ -17,13 +17,37 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import JointState
 from std_srvs.srv import Trigger
 from gz.msgs10.boolean_pb2 import Boolean
+from gz.msgs10.empty_pb2 import Empty
 from gz.msgs10.entity_pb2 import Entity
 from gz.msgs10.entity_factory_v_pb2 import EntityFactory_V
 from gz.msgs10.pose_v_pb2 import Pose_V
+from gz.msgs10.scene_pb2 import Scene
 from gz.transport13 import Node
 import yaml
 
 from vacuum_pick import STARTUP_IK_TIMEOUT, UR_JOINTS
+
+
+def clear_arm_pedestal(gz):
+    """Confirm the placeholder is gone before the launch can spawn the UR10e."""
+    name = "arm_pedestal"
+    scene_service = "/world/factory/scene/info"
+    deadline = monotonic() + 10
+    removal_requested = False
+    while monotonic() < deadline:
+        ok, scene = gz.request(scene_service, Empty(), Empty, Scene, 1000)
+        if ok:
+            if not any(model.name == name for model in scene.model):
+                print(f"Factory {name} absent; UR10e spawn area is clear.", flush=True)
+                return
+            if not removal_requested:
+                # Gazebo queues removals. Confirm absence from a later scene response.
+                removed, response = gz.request(
+                    "/world/factory/remove", Entity(name=name, type=Entity.MODEL),
+                    Entity, Boolean, 1000)
+                removal_requested = removed and response.data
+        sleep(0.1)
+    raise SystemExit(f"Could not confirm removal of factory model {name}; UR10e spawn blocked.")
 
 
 def wait_for_active_controller(node, controller_name, timeout):
@@ -162,6 +186,7 @@ def main():
                                       Entity(name=name, type=Entity.MODEL), Entity, Boolean, 5000)
             if not ok or not response.data:
                 raise SystemExit(f"Could not replace factory model {name}.")
+        clear_arm_pedestal(gz)
         return
     # Physical equipment is added after Gazebo's initial joint hold.
     rclpy.init(args=[])
