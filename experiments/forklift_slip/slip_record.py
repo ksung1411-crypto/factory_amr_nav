@@ -50,11 +50,14 @@ def record(out):
         pass
 
 
+def wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
 def in_frame(box, pal):
     dx, dy = box[0] - pal[0], box[1] - pal[1]
     c, s = math.cos(-pal[3]), math.sin(-pal[3])
-    yaw = (box[3] - pal[3] + math.pi) % (2 * math.pi) - math.pi
-    return dx * c - dy * s, dx * s + dy * c, box[2] - pal[2], yaw
+    return dx * c - dy * s, dx * s + dy * c, box[2] - pal[2], wrap(box[3] - pal[3])
 
 
 def analyze(path, pallet):
@@ -68,9 +71,12 @@ def analyze(path, pallet):
     z0 = before['poses'][pallet][2]
     # grounded after the trip: pallet back near its start height and moved > 2 m
     p0 = before['poses'][pallet]
-    after = next(r for r in samples if r['t'] > t_lift
+    after = next((r for r in samples if r['t'] > t_lift
                  and abs(r['poses'][pallet][2] - z0) < 0.01
-                 and math.hypot(r['poses'][pallet][0] - p0[0], r['poses'][pallet][1] - p0[1]) > 2.0)
+                 and math.hypot(r['poses'][pallet][0] - p0[0], r['poses'][pallet][1] - p0[1]) > 2.0), None)
+    if after is None:
+        print('하역 미확인: LIFT 뒤 바닥에 내려놓은 기록이 없어 미끄러짐을 계산할 수 없음')
+        return None
     boxes = [b for b in before['poses'] if b.startswith('box_')
              and math.hypot(before['poses'][b][0] - p0[0], before['poses'][b][1] - p0[1]) < 0.5]
     print(f'pallet {pallet}: before t={before["t"]:.1f}, after t={after["t"]:.1f}, boxes={len(boxes)}')
@@ -79,7 +85,7 @@ def analyze(path, pallet):
         a, c = in_frame(before['poses'][b], p0), in_frame(after['poses'][b], after['poses'][pallet])
         d = math.hypot(c[0] - a[0], c[1] - a[1]) * 1000
         worst = max(worst, d)
-        print(f'  {b}: slip {d:.1f} mm, dz {(c[2] - a[2]) * 1000:+.1f} mm, dyaw {math.degrees(c[3] - a[3]):+.2f} deg')
+        print(f'  {b}: slip {d:.1f} mm, dz {(c[2] - a[2]) * 1000:+.1f} mm, dyaw {math.degrees(wrap(c[3] - a[3])):+.2f} deg')
     print(f'max slip {worst:.1f} mm')
     return worst
 
