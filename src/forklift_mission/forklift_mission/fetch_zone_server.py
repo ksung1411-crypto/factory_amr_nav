@@ -121,7 +121,8 @@ class FetchZoneServer(Node):
         self.pallet_state = {}        # 이름 → "attached" / "detached"
         self.inventory = None
         self.busy = False
-        self.halt = {'safety': False, 'e_stop': False}     # 안전 정지·비상정지 (둘 중 하나라도 켜지면 멈춤)
+        watch_gate = self.declare_parameter('watch_speed_gate', False).value
+        self.halt = {'safety': False, 'e_stop': False, 'gate': watch_gate}
         self.stage = None
 
         # 직진 동작 속도 명령 → twist_mux(우선순위 20) → cmd_vel_gate → Gazebo (D-119)
@@ -138,6 +139,11 @@ class FetchZoneServer(Node):
                                  callback_group=cb)
         self.create_subscription(Bool, '/e_stop', lambda m: self.halt.__setitem__('e_stop', m.data), LATCHED,
                                  callback_group=cb)
+        if watch_gate:
+            # Pause the mission while the gate is waiting for a fresh person decision.
+            self.create_subscription(Bool, '/cmd_vel_gate/blocked',
+                                     lambda m: self.halt.__setitem__('gate', m.data), LATCHED,
+                                     callback_group=cb)
         self.nav = ActionClient(self, NavigateToPose, 'navigate_to_pose', callback_group=cb)
         self.path_follower = ActionClient(self, FollowPath, 'follow_path', callback_group=cb)
         self.planner = ActionClient(self, ComputePathToPose, 'compute_path_to_pose', callback_group=cb)
@@ -548,7 +554,7 @@ class FetchZoneServer(Node):
             self.get_logger().info(f'단계: {stage}')
 
     def halted(self):
-        return self.halt['safety'] or self.halt['e_stop']
+        return any(self.halt.values())
 
     def wait_while_halted(self):
         """안전 정지·비상정지가 켜져 있으면 풀릴 때까지 기다린다. 기다린 시간[s]을 돌려줌 (시간 초과 계산에서 뺌).
@@ -556,7 +562,11 @@ class FetchZoneServer(Node):
         if not self.halted():
             return 0.0
         t0 = time.monotonic()
-        why = '비상정지' if self.halt['e_stop'] else '사람 가까움'
+        why = '사람 감지 제한 수신 대기'
+        if self.halt['e_stop']:
+            why = '비상정지'
+        elif self.halt['safety']:
+            why = '사람 가까움'
         self.get_logger().warn(f'{why} → 일시 정지 ({self.stage} 중)')
         resume = self.stage
         self.feedback('PAUSED_SAFETY')

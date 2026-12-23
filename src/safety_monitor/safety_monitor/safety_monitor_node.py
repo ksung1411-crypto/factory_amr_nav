@@ -39,14 +39,16 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from factory_interfaces.msg import SafetyAlert
+from nav_msgs.msg import Odometry
 from nav2_msgs.msg import SpeedLimit
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformListener
+
+from .cmd_vel_gate import LIMIT_QOS, LIMIT_TIMEOUT
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP = 5, 6, 11, 12      # COCO 관절 번호
@@ -116,7 +118,11 @@ class SafetyMonitor(Node):
 
         self.bridge = CvBridge()
         self.lock = threading.Lock()
+        self.merge_limits = dp('merge_speed_limits', False).value
         self.image = None
+        self.person_decision_at = None
+        self.last_sent_decision = None
+        self.last_person_limit = None
         self.scan = None
         self.e_stop = False
         self.stop_active = False
@@ -126,7 +132,11 @@ class SafetyMonitor(Node):
         self.last_alert = (None, None, 0.0)
 
         self.stop_pub = self.create_publisher(Bool, '/safety/stop', LATCHED)
-        self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
+        if self.merge_limits:
+            self.limit_pub = self.create_publisher(SpeedLimit, '/forklift/limit/person', LIMIT_QOS)
+            self.create_timer(0.5, self.publish_fresh_person_limit)
+        else:
+            self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
         self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
         self.img_pub = self.create_publisher(Image, '/safety/pose_image', 2)
         # 큰 RGB 프레임은 안정적으로 받고, 추론 대기열에는 최신 프레임만 둔다.
@@ -143,7 +153,7 @@ class SafetyMonitor(Node):
     # ------------------------------------------------------------------ 받기
     def on_image(self, msg):
         with self.lock:
-            self.image = msg
+            self.image = (msg, time.monotonic())
 
     def on_estop(self, msg):
         if msg.data == self.e_stop:
@@ -207,11 +217,14 @@ class SafetyMonitor(Node):
     # ------------------------------------------------------------------ 한 번 판단
     def step(self):
         with self.lock:
-            msg, self.image = self.image, None
-        if msg is None:
+            frame, self.image = self.image, None
+        if frame is None:
             yld = self.crosswalk(self.robot_pose(), [])
-            self.update(yld, yld, [], crosswalk=yld)
+            # During a camera outage keep any explicit stop until a valid frame clears it.
+            if yld or not self.merge_limits:
+                self.update(yld, yld, [], crosswalk=yld)
             return
+        msg, received_at = frame
         img = self.bridge.imgmsg_to_cv2(msg, 'rgb8')
         h, w = img.shape[:2]
         res = self.model.predict(img[:, :, ::-1], conf=self.p('conf'), classes=[0], verbose=False)[0]
@@ -271,7 +284,14 @@ class SafetyMonitor(Node):
                 f.write(f"{time.time():.2f} 정지 {int(stop)} 양보 {int(yld)} v {self.v:.2f} 위치 "
                         f"{'-' if pose is None else f'({pose[0]:.2f},{pose[1]:.2f},{math.degrees(pose[2]):.0f}°)'} "
                         f"사람 {len(people)} {ps} 추적 {tr}\n")
+        if self.merge_limits and time.monotonic() - received_at > LIMIT_TIMEOUT:
+            return
         self.update(stop or yld, slow or yld, people, worst, crosswalk=yld)
+        if self.merge_limits:
+            self.person_decision_at = received_at
+            limit = float(self.p('slow_percent')) if self.slow_active else 0.0
+            if limit != self.last_person_limit:
+                self.publish_fresh_person_limit()
         if self.img_pub.get_subscription_count() > 0:
             self.publish_image(res, msg, people)
 
@@ -349,6 +369,19 @@ class SafetyMonitor(Node):
         return bw > bh * 1.3
 
     # ------------------------------------------------------------------ 내보내기
+    def publish_fresh_person_limit(self):
+        stamp = self.person_decision_at
+        if (stamp is None or stamp == self.last_sent_decision
+                or time.monotonic() - stamp > LIMIT_TIMEOUT):
+            return
+        # A heartbeat represents a newly processed frame, never the last decision on repeat.
+        limit = float(self.p('slow_percent')) if self.slow_active else 0.0
+        msg = SpeedLimit(percentage=True, speed_limit=limit)
+        msg.header.stamp = self.get_clock().now().to_msg()
+        self.limit_pub.publish(msg)
+        self.last_person_limit = limit
+        self.last_sent_decision = stamp
+
     def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False):
         now = time.monotonic()
         if stop_cond:
@@ -364,10 +397,9 @@ class SafetyMonitor(Node):
             self.get_logger().warn('사람 가까움 → 정지' if stop else '정지 해제')
         if slow != self.slow_active:
             self.slow_active = slow
-            lim = SpeedLimit()
-            lim.percentage = True
-            lim.speed_limit = float(self.p('slow_percent')) if slow else 0.0     # 0 = 제한 없음 (Nav2 규칙)
-            self.limit_pub.publish(lim)
+            if not self.merge_limits:
+                self.limit_pub.publish(SpeedLimit(
+                    percentage=True, speed_limit=float(self.p('slow_percent')) if slow else 0.0))
             self.get_logger().info(f'감속 {self.p("slow_percent"):.0f} %' if slow else '감속 해제')
 
         if crosswalk != self.yield_active:

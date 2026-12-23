@@ -122,6 +122,12 @@ def make_params(context, *args, **kwargs):
     # 지게차: collision_monitor는 자기 외곽(포크·실은 팔레트) 점을 지운 라이다를 씀 (scan_self_filter)
     # AMCL, 전역 코스트맵, 로컬 장애물 지우기는 원본 /scan을 유지한다.
     if LaunchConfiguration('robot').perform(context) == 'forklift':
+        if LaunchConfiguration('merge_speed_limits').perform(context).lower() == 'true':
+            # Only the gate publishes the merged limit in this Gazebo test mode.
+            route = params.get('route_server', {}).get('ros__parameters', {})
+            if 'operations' in route:
+                route['operations'] = [name for name in route['operations']
+                                       if route.get(name, {}).get('plugin') != 'nav2_route::AdjustSpeedLimit']
         if LaunchConfiguration('slam').perform(context).lower() == 'false':
             # Factory Gazebo poses own map -> odom. AMCL still reports diagnostic poses.
             params['amcl']['ros__parameters']['tf_broadcast'] = False
@@ -143,7 +149,8 @@ def make_params(context, *args, **kwargs):
     nav2_dir = get_package_share_directory('nav2_bringup')
     gazebo_dir = get_package_share_directory('factory_gazebo')
     if LaunchConfiguration('robot').perform(context) == 'forklift':
-        return forklift_actions(context, tmp.name, standby)
+        follow_path = params['controller_server']['ros__parameters'].get('FollowPath', {})
+        return forklift_actions(context, tmp.name, standby, float(follow_path.get('desired_linear_vel', 1.0)))
     return [IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'tb3_simulation_launch.py')),
         launch_arguments={
@@ -160,9 +167,10 @@ def make_params(context, *args, **kwargs):
     )]
 
 
-def forklift_actions(context, params_file, standby):
+def forklift_actions(context, params_file, standby, base_speed):
     """지게차 모델로 시뮬레이션 + Nav2 조립 (tb3_simulation_launch.py와 같은 순서)."""
     lc = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
+    merge_speed_limits = lc('merge_speed_limits').lower() == 'true'
     gazebo_dir = get_package_share_directory('factory_gazebo')
     desc_dir = get_package_share_directory('forklift_description')
     nav2_dir = get_package_share_directory('nav2_bringup')
@@ -203,13 +211,15 @@ def forklift_actions(context, params_file, standby):
              parameters=[{'sim_costmap_marking': True}]),
         # 반출 미션 서버 /forklift/fetch_zone (sim time 안 씀, Gazebo 위치는 gz.transport로)
         # 직진 동작은 cmd_vel_mission → twist_mux, 안전 정지·비상정지 때 일시 정지(PAUSED_SAFETY)
-        Node(package='forklift_mission', executable='fetch_zone_server', output='screen'),
+        Node(package='forklift_mission', executable='fetch_zone_server', output='screen',
+             parameters=[{'watch_speed_gate': merge_speed_limits}]),
         # 속도 명령 우선순위: Nav2(10) < 반출 미션(20), /e_stop 잠금(255) → cmd_vel_mux
         Node(package='twist_mux', executable='twist_mux', output='screen',
              parameters=[os.path.join(get_package_share_directory('safety_monitor'), 'config', 'twist_mux.yaml')],
              remappings=[('cmd_vel_out', 'cmd_vel_mux')]),
         # 마지막 관문: Gazebo로 가는 cmd_vel은 여기서만. 비상정지·안전 정지·입력 끊김이면 0 (sim time 안 씀)
-        Node(package='safety_monitor', executable='cmd_vel_gate', output='screen'),
+        Node(package='safety_monitor', executable='cmd_vel_gate', output='screen',
+             parameters=[{'merge_speed_limits': merge_speed_limits, 'base_speed_mps': base_speed}]),
     ]
     if lc('slam').lower() == 'false':
         actions.append(Node(package='forklift_mission', executable='sim_map_transform',
@@ -221,7 +231,8 @@ def forklift_actions(context, params_file, standby):
                   '비상정지·collision_monitor(라이다)는 동작함')
         else:
             # 안전 모니터: 카메라 YOLO pose + 라이다 거리 → 감속·정지·경보 (ultralytics가 가상환경에 있어 그 python으로)
-            actions.append(Node(package='safety_monitor', executable='safety_monitor', output='screen', prefix=py))
+            actions.append(Node(package='safety_monitor', executable='safety_monitor', output='screen', prefix=py,
+                                parameters=[{'merge_speed_limits': merge_speed_limits}]))
     if lc('use_rviz').lower() == 'true':
         actions.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(os.path.join(nav2_dir, 'launch', 'rviz_launch.py')),
@@ -248,6 +259,8 @@ def generate_launch_description():
                               description='True면 Gazebo 창 없이 실행'),
         DeclareLaunchArgument('safety', default_value='true',
                               description='true면 안전 모니터(카메라 자세추정) 실행. 비상정지·속도 관문은 항상 켜짐'),
+        DeclareLaunchArgument('merge_speed_limits', default_value='false',
+                              description='Gazebo에서 하중·사람 감지 제한을 합쳐 최종 명령에 적용'),
         DeclareLaunchArgument('use_rviz', default_value='False',
                               description='RViz 띄우기'),
         DeclareLaunchArgument('params_file', default_value=os.path.join(nav_dir, 'params', 'nav2_params.yaml'),
