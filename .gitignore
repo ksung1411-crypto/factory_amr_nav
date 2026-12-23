@@ -14,6 +14,10 @@ experiments/d106/carton_defects/*
 !experiments/forklift_slip/
 experiments/forklift_slip/*
 !experiments/forklift_slip/slip_record.py
+!experiments/forklift_speed_limit/
+experiments/forklift_speed_limit/*
+!experiments/forklift_speed_limit/trial.launch.py
+!experiments/forklift_speed_limit/probe.py
 
 # colcon (ROS 2)
 build/
