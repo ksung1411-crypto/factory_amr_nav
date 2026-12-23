@@ -44,7 +44,8 @@ D-129에서 웹 관제 뼈대는 가영이 만들고, 1/6에 성민의 사람 �
 - 패널마다 파일을 따로 두고 각자 자기 파일을 관리한다.
   - 가영: 뼈대 `factory_web/www/index.html`, `factory_web/www/panels/load.js`
   - 성민: `factory_web/www/panels/person.js`
-  - 새 패널은 `index.html`에 `<script>` 한 줄로 붙인다. 이 한 줄만 고칠 때는 상대에게 알린다.
+  - 패널 파일은 ES 모듈로 `mount<이름>Panel({ container, ros, ROSLIB, videoBaseUrl })` 함수 하나를 내보낸다(성민 `person.js`의 `mountPersonPanel`과 같은 형태).
+  - `index.html`은 `<script type="module">`에서 rosbridge 연결(`ROSLIB.Ros`)을 하나만 만들고, 각 패널을 `import`해 자기 자리(`#panel-person` 등)와 이 연결, 영상 서버 주소를 넘겨 호출한다. 새 패널은 이 `import`와 호출 줄만 추가한다. 이 줄만 고칠 때는 상대에게 알린다.
 - 포트: rosbridge `9090`, web_video_server `8080`, 페이지는 정적 파일로 제공한다.
 
 **시험 결과 (12/22)**

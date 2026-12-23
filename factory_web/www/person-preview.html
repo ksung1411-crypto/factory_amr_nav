@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>사람 감지 패널 시험</title>
+<style>
+  body { margin: 0; color: #eef4fa; background: #090f18; font: 15px/1.5 system-ui, sans-serif; }
+  main { width: min(92%, 620px); margin: 38px auto; }
+  h1 { font-size: 1.4rem; margin: 0 0 12px; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  button { color: inherit; background: #182536; border: 1px solid #354963; border-radius: 7px; padding: 7px 11px; cursor: pointer; }
+  button:hover, button:focus-visible { background: #2b4664; }
+</style>
+<main>
+  <h1>사람 감지 패널 · 가짜 데이터 시험</h1>
+  <nav aria-label="시험 입력">
+    <button type="button" data-case="normal">정상</button>
+    <button type="button" data-case="slow">감속</button>
+    <button type="button" data-case="stop">정지</button>
+    <button type="button" data-case="resume">정지 해제</button>
+    <button type="button" data-case="unknown">거리 미확인</button>
+    <button type="button" data-case="loss">영상 끊김</button>
+    <button type="button" data-case="restore">영상 복구</button>
+  </nav>
+  <div id="panel-person"></div>
+</main>
+<script type="module">
+  import { mountPersonPanel } from './panels/person.js';
+
+  const panel = mountPersonPanel({ container: document.querySelector('#panel-person') });
+  const simulateFrame = () => panel.showVideo('가짜 영상 수신 중 · 실제 카메라 연결 없음');
+  const alerts = {
+    normal: { level: 0, distance: -1, message: '주변에 사람 없음' },
+    slow: { level: 1, distance: 2.43, message: '사람 가까움 · 감속 30%' },
+    stop: { level: 2, distance: 0.95, message: '경로 위 사람 · 정지' },
+    resume: { level: 0, distance: -1, message: '정지 해제' },
+    unknown: { level: 1, distance: -1, message: '사람 검출 · 거리 확인 불가' },
+  };
+  for (const button of document.querySelectorAll('button[data-case]')) {
+    button.addEventListener('click', () => {
+      const name = button.dataset.case;
+      if (name === 'loss') {
+        panel.showVideo('영상 수신 끊김');
+      } else if (name === 'restore') {
+        simulateFrame();
+      } else {
+        panel.updateStop({ data: name === 'stop' });
+        panel.receiveAlert(alerts[name]);
+      }
+    });
+  }
+  simulateFrame();
+  document.querySelector('[data-case="normal"]').click();
+</script>
+</html>
