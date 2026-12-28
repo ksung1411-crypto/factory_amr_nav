@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>forklift_load</name>
+  <version>0.1.0</version>
+  <description>지게차 하중: 팔레트 붙음 상태와 질량으로 빈차·적재·측정 불가를 발행 (가영, D-129)</description>
+  <maintainer email="factory-arm-nav@users.noreply.github.com">factory-arm-nav</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>factory_interfaces</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>factory_gazebo</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
