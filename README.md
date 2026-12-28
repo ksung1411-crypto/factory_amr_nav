@@ -198,6 +198,7 @@ factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루
 │   ├── forklift_navigation/     # 지게차 Nav2 설정, 지도, 시뮬레이션 실행 파일
 │   ├── forklift_mission/        # 지게차 빈 팔레트 스포너, (2주차) FetchZone 액션 서버
 │   ├── safety_monitor/          # 지게차 자세추정 위험 감지, collision_monitor·twist_mux 설정
+│   ├── forklift_load/           # 가영 하중 노드 (빈차·적재·측정 불가)
 │   └── control_gui/             # 지게차 관제 GUI(PySide6)
 ├── tools/model_comparison/      # 성민 데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
 ├── maps/                        # slam_toolbox로 만든 지도

@@ -132,7 +132,7 @@ float32 progress                # 0~1
 
 ## 6. 지게차 확장 · 하중
 
-> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트가 내보낼 토픽이다. [성민·가영 공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)은 확정됐으며, `factory_interfaces`의 메시지와 노드 연결은 구현 단계에서 반영한다.
+> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트가 내보낼 토픽이다. [성민·가영 공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)은 확정됐으며, `LoadState.msg`와 하중 노드(`forklift_load`)의 `/forklift/load` 발행은 12/28에 추가했다. `pallet_weights` 연결과 `/forklift/limit/load` 발행은 이어서 반영한다.
 
 ### 6.1 메시지
 

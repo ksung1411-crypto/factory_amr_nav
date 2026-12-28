@@ -12,6 +12,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/BoxDetection.msg"
   "msg/Inventory.msg"
   "msg/SafetyAlert.msg"
+  "msg/LoadState.msg"
   "srv/StartSorting.srv"
   "srv/SpawnPallet.srv"
   "action/PickPlace.action"
