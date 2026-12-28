@@ -300,7 +300,7 @@ class FetchZoneServer(Node):
         drop_heading = ob['pre_drop_yaw']
         # Keep the existing clear approach corridor. Pick the reachable free
         # slot with the shortest costmap-checked route from the loaded forklift.
-        slot_i, slot, approach = self.nearest_outbound_slot(drop_heading)
+        slot_i, slot, approach = self.nearest_outbound_slot(drop_heading, color)
         entry = slot.get('approach_entry')
         if entry is not None:
             # Enter from the east so the westward staging goal stays ahead.
@@ -449,12 +449,27 @@ class FetchZoneServer(Node):
             raise Aborted('출고장 빈 칸이 없음')
         return free
 
-    def nearest_outbound_slot(self, heading):
+    def outbound_approach_slot(self, index, slot, color):
+        if color == 'RED' and index == 1 and 'approach_via' not in slot:
+            # After leaving RED the forks face east. Move north before turning
+            # onto O2's westbound line so the first goal isn't directly behind.
+            # Back out into the same open aisle used for O1 before parking.
+            west_aisle = self.zone['outbound']['slots'][0]
+            return_route = {key: west_aisle[key]
+                            for key in ('return_backout_x', 'return_via', 'standby_reverse_start')
+                            if key in west_aisle}
+            return {**return_route, **slot,
+                    'approach_entry': {'x': -2.6, 'y': slot['y'] + 1.2, 'yaw': math.pi / 2},
+                    'approach_via': {'x': -3.65, 'y': slot['y']}}
+        return slot
+
+    def nearest_outbound_slot(self, heading, color):
         if not self.planner.wait_for_server(timeout_sec=5.0):
             raise Aborted('Nav2 경로 계산 서버가 없음')
         pre_x = self.zone['outbound']['pre_drop_x']
         candidates = []
-        for i, slot in self.free_outbound_slots():
+        for i, outbound_slot in self.free_outbound_slots():
+            slot = self.outbound_approach_slot(i, outbound_slot, color)
             entry = slot.get('approach_entry')
             via = slot.get('approach_via')
             stages = []
