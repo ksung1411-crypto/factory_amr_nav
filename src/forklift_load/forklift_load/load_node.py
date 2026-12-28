@@ -16,6 +16,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from factory_interfaces.msg import LoadState
 from nav2_msgs.msg import SpeedLimit
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -105,7 +106,8 @@ class LoadNode(Node):
                                          lambda m, n=name: self.on_state(n, m.data), 10)
         self.create_subscription(String, '/sort_manager/pallet_weights',
                                  lambda m: self.judge.on_weights(m.data, time.monotonic()), LOAD_QOS)
-        self.create_timer(0.5, self.publish)
+        # 기본 타이머는 시스템 시계가 뒤로 맞춰지면(WSL에서 약 2.3초씩) 그만큼 멈춰 받는 쪽이 만료로 본다
+        self.create_timer(0.5, self.publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self.get_logger().info(f'하중 노드 시작: 팔레트 질량 {mass} kg')
 
     def on_state(self, name, data):
