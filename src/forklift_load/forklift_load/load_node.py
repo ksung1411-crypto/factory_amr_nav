@@ -1,9 +1,12 @@
-"""하중 노드: 팔레트 붙음 상태로 빈차·적재·측정 불가를 판단해 /forklift/load로 보낸다 (docs/INTERFACES.md 6장).
+"""하중 노드: 팔레트 붙음 상태와 상자 무게로 빈차·적재·측정 불가를 판단해 /forklift/load로 보낸다 (docs/INTERFACES.md 6장).
 
   /forklift/pallet/<이름>/state (std_msgs/String, "attached"/"detached", 바뀔 때만) ──▶ [이 노드] ──▶ /forklift/load
+  /sort_manager/pallet_weights (std_msgs/String JSON, 약 1 Hz) ──────────────────────▶
 
 팔레트 스포너와 같은 이유로 sim time을 쓰지 않는다(time.monotonic).
 """
+import json
+import math
 import os
 import time
 import xml.etree.ElementTree as ET
@@ -20,6 +23,8 @@ from std_msgs.msg import String
 LOAD_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.VOLATILE, reliability=ReliabilityPolicy.RELIABLE)
 EXTRA_GRACE = 3.0   # [s] 교체 팔레트가 잠깐 붙는 것을 무시하는 시간 (임시값, 부착 시간을 잰 뒤 재검토)
 
+WEIGHTS_TIMEOUT = 3.0   # [s] 이보다 오래된 pallet_weights는 안 씀 (12/23 기록의 수신 간격 최대 1.14초)
+
 
 def pallet_mass(path):
     """팔레트 SDF의 링크 질량 합 [kg]. 읽을 수 없으면 None."""
@@ -28,6 +33,15 @@ def pallet_mass(path):
     except (OSError, ET.ParseError, TypeError, ValueError):
         return None
     return sum(masses) if masses else None
+
+
+def box_mass(weights, name):
+    """pallet_weights JSON에서 model이 name인 항목의 상자 무게 [kg]. 모르면 None."""
+    try:
+        total = next(p['total_kg'] for p in json.loads(weights)['pallets'].values() if p['model'] == name)
+        return float(total) if 0 <= total < math.inf else None
+    except (StopIteration, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 class LoadJudge:
@@ -39,10 +53,16 @@ class LoadJudge:
         # shortcut: 운반 중 이 노드만 다시 켜면 교체 팔레트가 떼어질 때 빈차로 잘못 봄,
         #           재시작이 필요해지면 스포너처럼 Gazebo 위치로 복원
         self.known = False
+        self.weights = None   # (마지막 pallet_weights JSON, 받은 시각)
 
-    def on_state(self, name, data, total_kg, now):
+    def on_weights(self, data, now):
+        self.weights = (data, now)
+
+    def on_state(self, name, data, now):
         if data == 'attached':
-            self.attached.setdefault(name, (now, total_kg))
+            # 들고 나면 그 색의 model이 비거나 새 팔레트로 바뀌므로 붙는 순간의 값을 저장해 하역까지 쓴다
+            fresh = self.weights and now - self.weights[1] <= WEIGHTS_TIMEOUT
+            self.attached.setdefault(name, (now, box_mass(self.weights[0], name) if fresh else None))
         elif data == 'detached':
             self.attached.pop(name, None)
         else:
@@ -79,13 +99,14 @@ class LoadNode(Node):
                 name = zones['pallet_name_format'].format(color=color.lower(), gen=gen)
                 self.create_subscription(String, f'/forklift/pallet/{name}/state',
                                          lambda m, n=name: self.on_state(n, m.data), 10)
+        self.create_subscription(String, '/sort_manager/pallet_weights',
+                                 lambda m: self.judge.on_weights(m.data, time.monotonic()), LOAD_QOS)
         self.create_timer(0.5, self.publish)
         self.get_logger().info(f'하중 노드 시작: 팔레트 질량 {mass} kg')
 
     def on_state(self, name, data):
         now = time.monotonic()
-        # 상자 무게(pallet_weights)는 아직 연결 전이라 None → 합의대로 측정 불가 (12/29 연결)
-        self.judge.on_state(name, data, None, now)
+        self.judge.on_state(name, data, now)
         if self.judge.judge(now) != self.last:
             self.publish()
 
