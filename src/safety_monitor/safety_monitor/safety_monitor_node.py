@@ -41,6 +41,7 @@ from cv_bridge import CvBridge
 from factory_interfaces.msg import SafetyAlert
 from nav_msgs.msg import Odometry
 from nav2_msgs.msg import SpeedLimit
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
@@ -131,10 +132,12 @@ class SafetyMonitor(Node):
         self.last_slow_cond = 0.0
         self.last_alert = (None, None, 0.0)
 
+        # 판단과 감속 제한 갱신 주기를 단조 시계로 유지한다.
+        steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
         self.stop_pub = self.create_publisher(Bool, '/safety/stop', LATCHED)
         if self.merge_limits:
             self.limit_pub = self.create_publisher(SpeedLimit, '/forklift/limit/person', LIMIT_QOS)
-            self.create_timer(0.5, self.publish_fresh_person_limit)
+            self.create_timer(0.5, self.publish_fresh_person_limit, clock=steady_clock)
         else:
             self.limit_pub = self.create_publisher(SpeedLimit, '/speed_limit', 10)
         self.alert_pub = self.create_publisher(SafetyAlert, '/safety/alert', 10)
@@ -146,7 +149,7 @@ class SafetyMonitor(Node):
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
         self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
         self.stop_pub.publish(Bool(data=False))
-        self.create_timer(1.0 / p('rate'), self.step)
+        self.create_timer(1.0 / p('rate'), self.step, clock=steady_clock)
         self.get_logger().info(f'안전 모니터 시작: 경로 위 {p("stop_distance")} m·어디든 {p("near_stop_distance")} m 정지, '
                                f'{p("slow_distance")} m 감속 {p("slow_percent"):.0f} %')
 
