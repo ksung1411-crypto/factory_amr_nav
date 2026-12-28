@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FACTORY OPS · 지게차 관제</title>
+<link rel="icon" href="data:,">
+<style>
+  body { margin: 0; color: #edf3fb; background: #090f18; font: 15px/1.5 system-ui, sans-serif; }
+  body > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 18px 24px; border-bottom: 1px solid #2b3a4e; }
+  h1 { font-size: 1.3rem; margin: 0; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); align-items: start; gap: 18px; max-width: 1200px; margin: 0 auto; padding: 24px; }
+  #connection { color: #ffdd99; }
+  #connection[data-connected="true"] { color: #8ef4d0; }
+</style>
+<header>
+  <h1>FACTORY OPS · 지게차 관제</h1>
+  <span id="connection" role="status">ROS 연결 중</span>
+</header>
+<main>
+  <div id="panel-load"></div>
+  <div id="panel-person"></div>
+</main>
+<script src="vendor/roslib-1.4.1.min.js"></script>
+<script type="module">
+  import { mountLoadPanel } from './panels/load.js';
+  import { mountPersonPanel } from './panels/person.js';
+
+  const RECONNECT_MS = 2000;
+  const { ROSLIB } = globalThis;
+  const url = `ws://${location.hostname}:9090`;
+  const videoBaseUrl = `http://${location.hostname}:8080`;
+  const connection = document.querySelector('#connection');
+  const ros = new ROSLIB.Ros();
+
+  function showConnection(connected) {
+    connection.dataset.connected = connected;
+    connection.textContent = connected ? 'ROS 연결됨' : 'ROS 연결 끊김 · 다시 연결 중';
+  }
+  ros.on('connection', () => showConnection(true));
+  ros.on('error', () => {});   // 처리기가 없으면 roslib이 예외를 던짐. 실패하면 close도 오므로 거기서 다시 연결
+  ros.on('close', () => {
+    showConnection(false);
+    setTimeout(() => ros.connect(url), RECONNECT_MS);
+  });
+
+  // 첫 연결 뒤에 붙인다: 연결 전에 구독하면 첫 연결이 실패했을 때 roslib이 구독을 두 번 보내 메시지가 두 번 온다
+  ros.once('connection', () => {
+    // 새 패널은 위의 import와 여기 호출 한 줄을 추가한다 (D-130)
+    const shared = { ros, ROSLIB, videoBaseUrl };
+    mountLoadPanel({ container: document.querySelector('#panel-load'), ...shared });
+    mountPersonPanel({ container: document.querySelector('#panel-person'), ...shared });
+  });
+  ros.connect(url);
+</script>
+</html>
