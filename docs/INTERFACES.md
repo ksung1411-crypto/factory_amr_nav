@@ -132,7 +132,7 @@ float32 progress                # 0~1
 
 ## 6. 지게차 확장 · 하중
 
-> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트가 내보낼 토픽이다. [성민·가영 공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)은 확정됐으며, `LoadState.msg`와 하중 노드(`forklift_load`)의 `/forklift/load` 발행은 12/28에 추가했다. `pallet_weights`도 연결했다. `/forklift/limit/load` 발행은 이어서 반영한다.
+> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트가 내보낼 토픽이다. [성민·가영 공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)은 확정됐으며, `LoadState.msg`와 하중 노드(`forklift_load`)의 `/forklift/load` 발행은 12/28에 추가했다. `pallet_weights` 연결과 `/forklift/limit/load` 발행도 반영했다.
 
 ### 6.1 메시지
 
@@ -162,7 +162,7 @@ string reason                   # 측정 불가 사유 (화면 표시용), 그 �
 세 입력 토픽의 QoS는 `RELIABLE`, `VOLATILE`, 큐 깊이 1이다. 통합 구성에서 `cmd_vel_gate`가 두 제한을 합쳐 `/speed_limit`에 발행한다.
 
 - 2 Hz로 계속 보내므로 늦게 켠 쪽도 0.5초 안에 받는다. 받는 쪽도 `RELIABLE`로 구독한다(BEST_EFFORT 발행은 하지 않음).
-- 혼자 시험할 때는 `/forklift/limit/load`를 `/speed_limit`으로 remap해서 Nav2에 직접 연결한다(D-129).
+- 혼자 시험할 때는 `/forklift/limit/load`를 `/speed_limit`으로 remap해서 Nav2에 직접 연결한다(D-129): `ros2 run forklift_load load_node --ros-args -r /forklift/limit/load:=/speed_limit`. 합치기 구성(`merge_speed_limits:=true`)에서는 `ros2 launch forklift_load load.launch.py`로 켜고 remap하지 않는다.
 - 속도 제한 타입은 기존 `/speed_limit`과 같은 `SpeedLimit`이다. Nav2 규칙대로 `percentage = true`이고, `speed_limit = 0`은 **제한 없음**이다.
 - 퍼센트의 기준은 Nav2 최고 속도 `desired_linear_vel` = 1.0 m/s다(`nav2_params.yaml`). 예를 들어 60 %는 0.6 m/s다.
 - 하중 제한과 사람 감지 제한은 둘 다 퍼센트로 보낸다. m/s는 쓰지 않는다.

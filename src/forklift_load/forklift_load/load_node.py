@@ -1,7 +1,7 @@
-"""하중 노드: 팔레트 붙음 상태와 상자 무게로 빈차·적재·측정 불가를 판단해 /forklift/load로 보낸다 (docs/INTERFACES.md 6장).
+"""하중 노드: 팔레트 붙음 상태와 상자 무게로 빈차·적재·측정 불가를 판단해 하중과 속도 제한을 보낸다 (docs/INTERFACES.md 6장).
 
-  /forklift/pallet/<이름>/state (std_msgs/String, "attached"/"detached", 바뀔 때만) ──▶ [이 노드] ──▶ /forklift/load
-  /sort_manager/pallet_weights (std_msgs/String JSON, 약 1 Hz) ──────────────────────▶
+  /forklift/pallet/<이름>/state (std_msgs/String, "attached"/"detached", 바뀔 때만) ──▶ [이 노드] ──▶ /forklift/load (LoadState)
+  /sort_manager/pallet_weights (std_msgs/String JSON, 약 1 Hz) ──────────────────────▶            ──▶ /forklift/limit/load (SpeedLimit, %)
 
 팔레트 스포너와 같은 이유로 sim time을 쓰지 않는다(time.monotonic).
 """
@@ -15,12 +15,15 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from factory_interfaces.msg import LoadState
+from nav2_msgs.msg import SpeedLimit
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
 LOAD_QOS = QoSProfile(depth=1, durability=DurabilityPolicy.VOLATILE, reliability=ReliabilityPolicy.RELIABLE)
+# [%] Nav2 최고 속도(1.0 m/s) 기준, 0 = 제한 없음 (Gazebo 초기 시험값, INTERFACES 6.5)
+LIMIT_PERCENT = {LoadState.STATE_EMPTY: 0.0, LoadState.STATE_LOADED: 60.0, LoadState.STATE_UNKNOWN: 40.0}
 EXTRA_GRACE = 3.0   # [s] 교체 팔레트가 잠깐 붙는 것을 무시하는 시간 (임시값, 부착 시간을 잰 뒤 재검토)
 
 WEIGHTS_TIMEOUT = 3.0   # [s] 이보다 오래된 pallet_weights는 안 씀 (12/23 기록의 수신 간격 최대 1.14초)
@@ -94,6 +97,7 @@ class LoadNode(Node):
         self.judge = LoadJudge(mass)
         self.last = None
         self.pub = self.create_publisher(LoadState, '/forklift/load', LOAD_QOS)
+        self.limit_pub = self.create_publisher(SpeedLimit, '/forklift/limit/load', LOAD_QOS)
         for color in zones['pallets']:
             for gen in range(zones['max_generations']):
                 name = zones['pallet_name_format'].format(color=color.lower(), gen=gen)
@@ -119,6 +123,7 @@ class LoadNode(Node):
         msg = LoadState(state=state, pallet=pallet, load_kg=load_kg, reason=reason)
         msg.header.stamp = self.get_clock().now().to_msg()
         self.pub.publish(msg)
+        self.limit_pub.publish(SpeedLimit(header=msg.header, percentage=True, speed_limit=LIMIT_PERCENT[state]))
 
 
 def main():
