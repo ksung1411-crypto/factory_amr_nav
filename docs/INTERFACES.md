@@ -132,7 +132,7 @@ float32 progress                # 0~1
 
 ## 6. 지게차 확장 · 하중
 
-> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트가 내보낼 토픽이다. [성민·가영 공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)은 확정됐으며, `LoadState.msg`와 하중 노드(`forklift_load`)의 `/forklift/load` 발행은 12/28에 추가했다. `pallet_weights` 연결과 `/forklift/limit/load` 발행은 이어서 반영한다.
+> [D-129](../DECISION.md#d-129-지게차-확장-파트를-기능별로-나누고-마지막에-합친다) 하중 파트가 내보낼 토픽이다. [성민·가영 공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)은 확정됐으며, `LoadState.msg`와 하중 노드(`forklift_load`)의 `/forklift/load` 발행은 12/28에 추가했다. `pallet_weights` 연결과 `/forklift/limit/load` 발행도 반영했다.
 
 ### 6.1 메시지
 
@@ -162,7 +162,7 @@ string reason                   # 측정 불가 사유 (화면 표시용), 그 �
 세 입력 토픽의 QoS는 `RELIABLE`, `VOLATILE`, 큐 깊이 1이다. 통합 구성에서 `cmd_vel_gate`가 두 제한을 합쳐 `/speed_limit`에 발행한다.
 
 - 2 Hz로 계속 보내므로 늦게 켠 쪽도 0.5초 안에 받는다. 받는 쪽도 `RELIABLE`로 구독한다(BEST_EFFORT 발행은 하지 않음).
-- 혼자 시험할 때는 `/forklift/limit/load`를 `/speed_limit`으로 remap해서 Nav2에 직접 연결한다(D-129).
+- 혼자 시험할 때는 `/forklift/limit/load`를 `/speed_limit`으로 remap해서 Nav2에 직접 연결한다(D-129): `ros2 run forklift_load load_node --ros-args -r /forklift/limit/load:=/speed_limit`. 합치기 구성(`merge_speed_limits:=true`)에서는 `ros2 launch forklift_load load.launch.py`로 켜고 remap하지 않는다.
 - 속도 제한 타입은 기존 `/speed_limit`과 같은 `SpeedLimit`이다. Nav2 규칙대로 `percentage = true`이고, `speed_limit = 0`은 **제한 없음**이다.
 - 퍼센트의 기준은 Nav2 최고 속도 `desired_linear_vel` = 1.0 m/s다(`nav2_params.yaml`). 예를 들어 60 %는 0.6 m/s다.
 - 하중 제한과 사람 감지 제한은 둘 다 퍼센트로 보낸다. m/s는 쓰지 않는다.
@@ -191,6 +191,7 @@ string reason                   # 측정 불가 사유 (화면 표시용), 그 �
 
 - **들기 직전 값 저장**: 팔레트가 `attached`로 바뀌는 순간, `pallet_weights`에서 `model`이 **그 팔레트 이름과 같은** 항목의 `total_kg`를 저장하고 운반 내내 쓴다. 색으로 찾지 않는다.
   - 이유: 운반 중(`LEAVE_ZONE` 뒤)에는 그 색의 `model`이 새 빈 팔레트로 바뀌는데, `total_kg`는 하역이 확인될 때(`RETURN` 중 또는 반출 종료)까지 이전 값으로 남는다(`clear_dispatched_inventory`). 운반 중에 다시 읽으면 빈 팔레트에 이전 무게가 붙는다.
+- **`pallet_weights` 입력 만료**: 붙는 순간에 마지막 `pallet_weights`를 받은 지 **3초**가 넘었으면 쓰지 않고 `측정 불가`로 둔다. 실제 수신 간격이 약 1.1초(12/23 기록 최대 1.14초)라 6.4의 1초는 쓸 수 없다. 저장한 뒤에는 `pallet_weights`가 끊겨도 하역까지 저장값을 쓴다.
 - **새 팔레트의 자동 부착은 무시**: `LEAVE_ZONE`에서 스포너가 빈 팔레트를 만들면 그 팔레트가 지게차에 잠깐 붙었다가 떼어진다(D-107 규칙 2, 스포너 `detach_timeout` 2초). 이미 실은 팔레트가 있을 때 새로 붙은 팔레트는 **3초 동안** 무시하고 상태를 유지한다. 3초가 지나도 붙어 있으면 스포너가 떼기에 실패한 것이므로 `측정 불가`로 바꾼다(`reason`: "팔레트 2개 부착").
 - **시작할 때**: 붙음 상태는 바뀔 때만 발행되고 저장되지 않는다(TRANSIENT_LOCAL 아님). 시뮬레이션과 같은 launch로 켜면 시작 정리(스포너의 자동 부착 → 떼기)를 받아서 바로 빈차가 된다. 실행 중에 하중 노드만 다시 켜면 다음 변화까지 `측정 불가`로 둔다(`reason`: "붙음 상태 대기"). 스포너처럼 Gazebo 위치로 포크 위 팔레트를 찾는 복원은 필요해지면 추가한다.
 - 붙음 상태는 바뀔 때만 발행되므로, 시간이 지났다고 값을 만료시키지 않는다.
