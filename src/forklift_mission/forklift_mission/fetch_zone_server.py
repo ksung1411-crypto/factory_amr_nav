@@ -450,16 +450,18 @@ class FetchZoneServer(Node):
         return free
 
     def outbound_approach_slot(self, index, slot, color):
-        if color == 'RED' and index == 1 and 'approach_via' not in slot:
-            # After leaving RED the forks face east. Move north before turning
-            # onto O2's westbound line so the first goal isn't directly behind.
+        if color == 'RED' and index in (1, 2, 3) and 'approach_via' not in slot:
+            # RED exits facing east. Start with a northbound leg for O2 or a
+            # southbound leg for O3/O4 before lining up with the westbound lane.
+            entry_y = slot['y'] + 1.2 if index == 1 else -0.85
+            entry_yaw = math.pi / 2 if index == 1 else -math.pi / 2
             # Back out into the same open aisle used for O1 before parking.
             west_aisle = self.zone['outbound']['slots'][0]
             return_route = {key: west_aisle[key]
                             for key in ('return_backout_x', 'return_via', 'standby_reverse_start')
                             if key in west_aisle}
             return {**return_route, **slot,
-                    'approach_entry': {'x': -2.6, 'y': slot['y'] + 1.2, 'yaw': math.pi / 2},
+                    'approach_entry': {'x': -2.6, 'y': entry_y, 'yaw': entry_yaw},
                     'approach_via': {'x': -3.65, 'y': slot['y']}}
         return slot
 
@@ -771,6 +773,7 @@ class FetchZoneServer(Node):
             raise Aborted('Nav2 주행 서버가 없음')
         t0 = time.monotonic()
         resumed = False
+        retried_tf = False
         turn_budget = NavTurnBudget(self.pose(self.robot))
         while True:
             t0 += self.wait_while_halted()
@@ -856,11 +859,27 @@ class FetchZoneServer(Node):
             if paused:
                 resumed = True
                 continue                                # 기다렸다가 같은 목표를 다시 보냄
-            if res.result().status != GoalStatus.STATUS_SUCCEEDED:
+            outcome = res.result()
+            if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+                detail = outcome.result.error_msg
+                tf_delay = ('extrapolation into the future' in detail.lower()
+                            or outcome.result.error_code in (
+                                FollowPath.Result.TF_ERROR, ComputePathToPose.Result.TF_ERROR))
+                if outcome.status == GoalStatus.STATUS_ABORTED and tf_delay and not retried_tf:
+                    # Keep the same goal and the same turn budget. A TF gap
+                    # gets one retry; collision and progress failures do not.
+                    retried_tf = True
+                    self.get_logger().warning(f'{what}: TF 수신 지연, 같은 목표로 한 번 재시도 ({detail})')
+                    deadline = time.monotonic() + 0.25
+                    while time.monotonic() < deadline:
+                        self.check_cancel()
+                        self.stop()
+                    continue
                 rx, ry, ryaw = self.pose(self.robot)
-                raise Aborted(f'{what}: Nav2 주행 실패 (상태 {res.result().status}), 실제 위치 '
+                raise Aborted(f'{what}: Nav2 주행 실패 (상태 {outcome.status}), 실제 위치 '
                               f'({rx:.2f}, {ry:.2f}, {math.degrees(ryaw):.0f}°), '
-                              f'목표 ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
+                              f'목표 ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)'
+                              + (f': {detail}' if detail else ''))
             if outbound_handoff:
                 _, _, actual_yaw = self.pose(self.robot)
                 if abs(wrap(yaw - actual_yaw)) > math.radians(30):

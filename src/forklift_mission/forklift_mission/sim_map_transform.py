@@ -34,7 +34,9 @@ class SimMapTransform(Node):
         options.msgs_per_sec = 30
         if not self.gz.subscribe(Pose_V, '/world/factory/dynamic_pose/info', self.on_poses, options):
             raise RuntimeError('Cannot subscribe to Gazebo factory model poses')
-        self.create_timer(0.04, self.publish_transform)
+        # Forward each new odometry timestamp promptly. Keep the TF stamp
+        # tied to odometry so a delayed sample never advertises future data.
+        self.create_timer(0.02, self.publish_transform)
 
     def on_poses(self, message):
         for pose in message.pose:
