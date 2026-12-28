@@ -19,6 +19,7 @@ import time
 import rclpy
 from geometry_msgs.msg import Twist
 from nav2_msgs.msg import SpeedLimit
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -60,7 +61,8 @@ class CmdVelGate(Node):
                                      lambda m: self.on_limit('load', m), LIMIT_QOS)
             self.create_subscription(SpeedLimit, '/forklift/limit/person',
                                      lambda m: self.on_limit('person', m), LIMIT_QOS)
-        self.create_timer(1.0 / p('rate'), self.tick)
+        # 시스템 시각이 뒤로 보정돼도 정지 명령과 입력 만료 검사를 계속한다.
+        self.create_timer(1.0 / p('rate'), self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
         self._publish_state()
         self.get_logger().info('속도 명령 관문 시작: cmd_vel_mux → cmd_vel (비상정지·안전 정지면 0)')
 
