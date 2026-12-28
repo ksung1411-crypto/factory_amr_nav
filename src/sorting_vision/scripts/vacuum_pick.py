@@ -773,15 +773,6 @@ class VacuumPick(Node):
             raise RuntimeError(f"{path.name}: unexpected joint names.")
         if not joints.points or not self.transfer_wrist_allowed(trajectory):
             raise RuntimeError(f"{path.name}: invalid or excessive wrist travel.")
-        sample = self.joint_sample
-        if sample is None or monotonic() - sample[0] > 1.5:
-            raise RuntimeError("Current joints are unavailable for fixed transfer.")
-        actual = dict(zip(UR_JOINTS, sample[1]))
-        start = [actual[name] for name in joints.joint_names]
-        start_error = max(abs(a - b) for a, b in zip(start, joints.points[0].positions))
-        if start_error > 0.04:
-            raise RuntimeError(f"{path.name}: saved start differs by {start_error:.3f} rad.")
-
         # Check the existing recording in the live scene without asking
         # MoveIt to solve a replacement trajectory.
         fk = GetPositionFK.Request()
@@ -805,7 +796,7 @@ class VacuumPick(Node):
             result = await_result(self.state_validity.call_async(request), 2.0)
             if not result.valid:
                 raise RuntimeError(f"{path.name}: a saved waypoint is invalid in the current scene.")
-        self.get_logger().info(f"fixed transfer: replaying {path.name}, start error {start_error:.3f} rad")
+        self.get_logger().info(f"fixed transfer: validated {path.name}")
         self.run_trajectory("fixed transfer", trajectory)
 
     def transfer_wrist_allowed(self, trajectory, limit=MAX_TRANSFER_WRIST_TRAVEL):
@@ -823,6 +814,30 @@ class VacuumPick(Node):
             point.velocities = [value * factor for value in point.velocities]
             point.accelerations = [value * factor**2 for value in point.accelerations]
         return timed
+
+    def wait_for_trajectory_start(self, stage, joints):
+        if not joints.points or not joints.joint_names:
+            raise RuntimeError(f"{stage}: trajectory has no joint start.")
+        goal = dict(zip(joints.joint_names, joints.points[0].positions))
+        if (len(goal) != len(joints.joint_names) or set(goal) != set(UR_JOINTS)
+                or not all(math.isfinite(value) for value in goal.values())):
+            raise RuntimeError(f"{stage}: trajectory start does not contain all UR joints.")
+        # Allow the previous motion to settle and require a newly received
+        # sample without editing the saved path or increasing MoveIt's tolerance.
+        started = monotonic()
+        deadline = started + 1.5
+        tolerance = 0.04 if self.factory_mode else 0.01
+        error = None
+        while monotonic() < deadline:
+            sample = self.joint_sample
+            if (sample is not None and sample[0] >= started and monotonic() - sample[0] <= 0.25
+                    and all(math.isfinite(value) for value in sample[1])):
+                error = max(abs(actual - goal[name]) for name, actual in zip(UR_JOINTS, sample[1]))
+                if error <= tolerance:
+                    return
+            sleep(0.02)
+        detail = "no fresh joint state" if error is None else f"start differs by {error:.3f} rad"
+        raise RuntimeError(f"{stage}: trajectory blocked before execution ({detail}).")
 
     def run_trajectory(self, stage, trajectory, samples=None):
         startup = stage == STARTUP_STAGE
@@ -842,6 +857,7 @@ class VacuumPick(Node):
             factor = min(self.stopped_pick_speedup, 1.0 / 0.42, math.sqrt(1.0 / 0.30))
             trajectory = self.shorten_trajectory(trajectory, factor)
             self.get_logger().info(f"{stage}: retimed stopped-pick trajectory ×{factor:.2f}")
+        self.wait_for_trajectory_start(stage, trajectory.joint_trajectory)
         goal = await_result(self.execute.send_goal_async(
             ExecuteTrajectory.Goal(trajectory=trajectory),
         ), 5.0, "startup trajectory acceptance" if startup else "ROS response")
