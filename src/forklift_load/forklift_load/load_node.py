@@ -87,6 +87,10 @@ class LoadJudge:
             if self.attached.get(name, (0, None))[1] is None:   # 복원한 팔레트가 실제로 붙으면 무게를 채움
                 self.attached[name] = (now, box_mass(self.weights[0], name) if fresh else None)
         elif data == 'detached':
+            # A single detach cannot establish that all forks are empty after restart.
+            # Wait for Gazebo's initial snapshot if no attachment state is known yet.
+            if not self.known:
+                return
             self.attached.pop(name, None)
         else:
             return

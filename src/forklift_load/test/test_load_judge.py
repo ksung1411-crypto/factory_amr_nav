@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 from factory_interfaces.msg import LoadState
-from forklift_load.load_node import LoadJudge, box_mass, pallet_mass, pallets_on_fork
+from forklift_load.load_node import LIMIT_PERCENT, LoadJudge, box_mass, pallet_mass, pallets_on_fork
 
 EMPTY, LOADED, UNKNOWN = LoadState.STATE_EMPTY, LoadState.STATE_LOADED, LoadState.STATE_UNKNOWN
 SDF = Path(__file__).parents[2] / 'factory_gazebo/models/quarter_pallet/model.sdf'
@@ -35,7 +35,7 @@ def test_box_mass_unknown(data):
 def test_pick_carry_drop():
     j = LoadJudge(15.0)
     assert j.judge(0)[0] == UNKNOWN                      # 첫 상태를 받기 전
-    j.on_state('pallet_blue_0', 'detached', 0)
+    j.restore([], 0)  # Gazebo confirms that no pallet is on the forks.
     assert j.judge(0) == (EMPTY, '', 0.0, '')
     j.on_weights(weights('pallet_blue_0', 4.0), 9)
     j.on_state('pallet_blue_0', 'attached', 10)
@@ -87,6 +87,17 @@ def test_restore():
     j.on_weights(weights('pallet_blue_0', 4.0), 1)
     j.on_state('pallet_blue_0', 'attached', 2)
     assert j.judge(2) == (LOADED, 'pallet_blue_0', 19.0, '')
+
+
+def test_replacement_detach_before_initial_pose():
+    j = LoadJudge(15.0)
+    j.on_state('pallet_blue_1', 'detached', 0)
+    assert j.judge(0) == (UNKNOWN, '', -1.0, '붙음 상태 대기')
+    j.restore(['pallet_blue_0'], 1)
+    assert j.judge(1) == (UNKNOWN, 'pallet_blue_0', -1.0, '상자 무게 모름')
+    assert LIMIT_PERCENT[j.judge(1)[0]] == 40.0
+    j.on_state('pallet_blue_0', 'detached', 2)
+    assert j.judge(2) == (EMPTY, '', 0.0, '')
 
 
 def test_other_unknown():
