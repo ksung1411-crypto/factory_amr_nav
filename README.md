@@ -200,6 +200,7 @@ factory-arm-nav/                 ← 이 폴더가 colcon 워크스페이스 루
 │   ├── safety_monitor/          # 지게차 자세추정 위험 감지, collision_monitor·twist_mux 설정
 │   ├── forklift_load/           # 가영 하중 노드 (빈차·적재·측정 불가)
 │   └── control_gui/             # 지게차 관제 GUI(PySide6)
+├── factory_web/                 # 웹 관제 (rosbridge + web_video_server, D-130): 틀·하중 패널 가영, 사람 감지 패널 성민
 ├── tools/model_comparison/      # 성민 데이터 수집·라벨링·학습·평가 스크립트 (colcon 빌드 대상 아님)
 ├── maps/                        # slam_toolbox로 만든 지도
 └── experiments/                 # KPI 측정 결과, 로그, 그래프
@@ -245,7 +246,7 @@ GUI는 PySide6가 가상환경에만 있어서 `ros2 run --prefix python3 ...`�
 sudo apt install ros-jazzy-navigation2 ros-jazzy-nav2-bringup ros-jazzy-nav2-minimal-tb3-sim ros-jazzy-turtlebot3-teleop \
   ros-jazzy-slam-toolbox ros-jazzy-nav2-collision-monitor \
   ros-jazzy-twist-mux ros-jazzy-turtlebot3-gazebo ros-jazzy-ur-simulation-gz ros-jazzy-ur-moveit-config \
-  ros-jazzy-ros2-controllers
+  ros-jazzy-ros2-controllers ros-jazzy-rosbridge-suite ros-jazzy-web-video-server
 
 # 2) Python 가상환경 (처음 한 번): 시스템 ROS 패키지를 보면서 YOLO·PySide6만 추가
 cd ~/study/factory-arm-nav        # git clone https://github.com/factory-arm-nav/factory-arm-nav.git 한 폴더
@@ -279,6 +280,10 @@ ros2 launch factory_bringup sorting_only.launch.py       # 성민 개발용: wor
 ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개발용: world + 지게차 + Nav2만
 # 분류 쪽 패키지는 launch/<패키지 이름>.launch.py가 있으면 자동 포함 (없으면 "건너뜀" 표시)
 # 규칙: src/factory_bringup/launch/parts.py 맨 위. world·/clock·/world/factory/create 브리지는 factory_gazebo/world.launch.py가 띄움
+
+# 6) 웹 관제: 시뮬레이션과 하중 노드를 켠 뒤 브라우저에서 http://localhost:8000
+ros2 launch forklift_load load.launch.py
+ros2 launch factory_web web.launch.py
 ```
 
 ## 9. 협업 규칙
