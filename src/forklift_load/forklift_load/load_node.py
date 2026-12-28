@@ -3,6 +3,7 @@
   /forklift/pallet/<이름>/state (std_msgs/String, "attached"/"detached", 바뀔 때만) ──▶ [이 노드] ──▶ /forklift/load (LoadState)
   /sort_manager/pallet_weights (std_msgs/String JSON, 약 1 Hz) ──────────────────────▶            ──▶ /forklift/limit/load (SpeedLimit, %)
 
+시작할 때 붙음 상태를 놓쳤거나 운반 중에 다시 켜졌으면 Gazebo 실제 위치로 포크 위 팔레트를 찾아 복원한다.
 팔레트 스포너와 같은 이유로 sim time을 쓰지 않는다(time.monotonic).
 """
 import json
@@ -15,6 +16,10 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from factory_interfaces.msg import LoadState
+from forklift_mission.pallet_spawner import FORK_CENTER_X, ON_FORK_DIST
+from gz.msgs10.pose_v_pb2 import Pose_V
+from gz.transport13 import Node as GzNode
+from gz.transport13 import SubscribeOptions
 from nav2_msgs.msg import SpeedLimit
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
@@ -48,25 +53,39 @@ def box_mass(weights, name):
         return None
 
 
+def pallets_on_fork(poses, pallets):
+    """Gazebo 위치 {모델: (x, y, yaw)}에서 포크 위에 있는 팔레트 이름. 지게차가 아직 없으면 None."""
+    if 'forklift' not in poses:
+        return None
+    x, y, yaw = poses['forklift']
+    fork = (x + FORK_CENTER_X * math.cos(yaw), y + FORK_CENTER_X * math.sin(yaw))
+    return [n for n in pallets if n in poses and math.dist(poses[n][:2], fork) < ON_FORK_DIST]
+
+
 class LoadJudge:
     """붙음 상태 → (state, pallet, load_kg, reason). ROS 없이 시험할 수 있게 노드와 나눔."""
 
     def __init__(self, pallet_kg):
         self.pallet_kg = pallet_kg
         self.attached = {}    # 이름 → (붙은 시각, 들기 직전 상자 무게). 붙은 순서라 첫 번째가 실은 팔레트
-        # shortcut: 운반 중 이 노드만 다시 켜면 교체 팔레트가 떼어질 때 빈차로 잘못 봄,
-        #           재시작이 필요해지면 스포너처럼 Gazebo 위치로 복원
         self.known = False
         self.weights = None   # (마지막 pallet_weights JSON, 받은 시각)
 
     def on_weights(self, data, now):
         self.weights = (data, now)
 
+    def restore(self, on_fork, now):
+        """붙음 상태를 아직 못 받았을 때만. 들기 직전 무게는 알 수 없으므로 포크 위에 있으면 측정 불가가 된다."""
+        if not self.known:
+            self.attached = {name: (now, None) for name in on_fork}
+            self.known = True
+
     def on_state(self, name, data, now):
         if data == 'attached':
             # 들고 나면 그 색의 model이 비거나 새 팔레트로 바뀌므로 붙는 순간의 값을 저장해 하역까지 쓴다
             fresh = self.weights and now - self.weights[1] <= WEIGHTS_TIMEOUT
-            self.attached.setdefault(name, (now, box_mass(self.weights[0], name) if fresh else None))
+            if self.attached.get(name, (0, None))[1] is None:   # 복원한 팔레트가 실제로 붙으면 무게를 채움
+                self.attached[name] = (now, box_mass(self.weights[0], name) if fresh else None)
         elif data == 'detached':
             self.attached.pop(name, None)
         else:
@@ -99,11 +118,17 @@ class LoadNode(Node):
         self.last = None
         self.pub = self.create_publisher(LoadState, '/forklift/load', LOAD_QOS)
         self.limit_pub = self.create_publisher(SpeedLimit, '/forklift/limit/load', LOAD_QOS)
-        for color in zones['pallets']:
-            for gen in range(zones['max_generations']):
-                name = zones['pallet_name_format'].format(color=color.lower(), gen=gen)
-                self.create_subscription(String, f'/forklift/pallet/{name}/state',
-                                         lambda m, n=name: self.on_state(n, m.data), 10)
+        self.pallets = [zones['pallet_name_format'].format(color=color.lower(), gen=gen)
+                        for color in zones['pallets'] for gen in range(zones['max_generations'])]
+        for name in self.pallets:
+            self.create_subscription(String, f'/forklift/pallet/{name}/state',
+                                     lambda m, n=name: self.on_state(n, m.data), 10)
+        self.on_fork = None    # gz 스레드가 채우고 publish()가 씀
+        self.gz_node = GzNode()
+        opts = SubscribeOptions()
+        opts.msgs_per_sec = 2
+        if not self.gz_node.subscribe(Pose_V, '/world/factory/dynamic_pose/info', self.on_poses, opts):
+            self.get_logger().error('Gazebo 위치 토픽 구독 실패')
         self.create_subscription(String, '/sort_manager/pallet_weights',
                                  lambda m: self.judge.on_weights(m.data, time.monotonic()), LOAD_QOS)
         # 기본 타이머는 시스템 시계가 뒤로 맞춰지면(WSL에서 약 2.3초씩) 그만큼 멈춰 받는 쪽이 만료로 본다
@@ -116,7 +141,20 @@ class LoadNode(Node):
         if self.judge.judge(now) != self.last:
             self.publish()
 
+    def on_poses(self, msg):
+        if self.judge.known:
+            return
+        poses = {}
+        for p in msg.pose:
+            q = p.orientation
+            yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+            poses[p.name] = (p.position.x, p.position.y, yaw)
+        self.on_fork = pallets_on_fork(poses, self.pallets)
+
     def publish(self):
+        if not self.judge.known and self.on_fork is not None:
+            self.judge.restore(self.on_fork, time.monotonic())
+            self.get_logger().info(f'붙음 상태를 못 받아 Gazebo 위치로 복원: 포크 위 {self.on_fork or "없음"}')
         result = self.judge.judge(time.monotonic())
         if result != self.last:
             self.get_logger().info(f'하중 상태: {result}')

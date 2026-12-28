@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 from factory_interfaces.msg import LoadState
-from forklift_load.load_node import LoadJudge, box_mass, pallet_mass
+from forklift_load.load_node import LoadJudge, box_mass, pallet_mass, pallets_on_fork
 
 EMPTY, LOADED, UNKNOWN = LoadState.STATE_EMPTY, LoadState.STATE_LOADED, LoadState.STATE_UNKNOWN
 SDF = Path(__file__).parents[2] / 'factory_gazebo/models/quarter_pallet/model.sdf'
@@ -59,6 +59,34 @@ def test_weights_missing_or_old():
             j.on_weights(weights('pallet_blue_0', 4.0), received)
         j.on_state('pallet_blue_0', 'attached', attached)
         assert j.judge(attached)[0] == state
+
+
+def test_pallets_on_fork():
+    poses = {'forklift': (-8.0, -4.0, 1.5708), 'pallet_blue_0': (-8.0, -3.2, 0.0), 'pallet_red_0': (-7.2, -4.0, 0.0)}
+    assert pallets_on_fork(poses, ['pallet_blue_0', 'pallet_red_0', 'pallet_red_1']) == ['pallet_blue_0']
+    assert pallets_on_fork({'pallet_blue_0': (0.0, 0.0, 0.0)}, ['pallet_blue_0']) is None
+
+
+def test_restore():
+    j = LoadJudge(15.0)
+    j.restore([], 0)
+    assert j.judge(0)[0] == EMPTY
+    j.restore(['pallet_blue_0'], 1)                      # 이미 상태를 알면 바꾸지 않음
+    assert j.judge(1)[0] == EMPTY
+    j = LoadJudge(15.0)                                  # 운반 중 재시작
+    j.restore(['pallet_blue_0'], 0)
+    unknown = (UNKNOWN, 'pallet_blue_0', -1.0, '상자 무게 모름')
+    assert j.judge(0) == unknown
+    j.on_state('pallet_blue_1', 'attached', 5)           # 교체 팔레트가 붙었다 떼어져도 빈차로 보지 않음
+    j.on_state('pallet_blue_1', 'detached', 6)
+    assert j.judge(6) == unknown
+    j.on_state('pallet_blue_0', 'detached', 7)
+    assert j.judge(7)[0] == EMPTY
+    j = LoadJudge(15.0)                                  # 포크를 넣은 상태에서 재시작한 뒤 붙임
+    j.restore(['pallet_blue_0'], 0)
+    j.on_weights(weights('pallet_blue_0', 4.0), 1)
+    j.on_state('pallet_blue_0', 'attached', 2)
+    assert j.judge(2) == (LOADED, 'pallet_blue_0', 19.0, '')
 
 
 def test_other_unknown():
