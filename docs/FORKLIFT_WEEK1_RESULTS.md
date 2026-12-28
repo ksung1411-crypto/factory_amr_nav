@@ -95,9 +95,36 @@ python3 -u experiments/forklift_speed_limit/probe.py "$trial_dir/record-live-loa
   | tee "$trial_dir/results-live-load.log"
 ```
 
-`--external-load`에서는 가짜 사람 감지 제한만 유지하고, `/forklift/limit/load`는 실제 하중 노드에서 받는다. 빈차 → 적재 → 하역 후 빈차의 하중 제한과 병합된 제한을 `events.jsonl`에서 비교한다. 실제 하중 노드를 이용한 실행은 후속 검증이다.
+`--external-load`에서는 시험용 사람 감지 제한을 유지하고, `/forklift/limit/load`는 실제 하중 노드에서 받는다. 빈차 → 적재 → 하역 후 빈차의 하중 제한과 병합된 제한을 `events.jsonl`에서 비교한다.
+
+## 12/28 실제 하중 왕복과 웹 관제 검증
+
+### 실제 하중을 연결한 파란 팔레트 반출
+
+[하중 발행 PR #9](https://github.com/ksung1411-crypto/factory_amr_nav/pull/9)의 하중 노드를 Gazebo 반출에 연결했다. 대기점 출발 시험은 인양 전에 중단돼, 진단 재시험은 파란 팔레트의 기존 진입 대기점에서 시작했다. 인양 전에는 시험용 속도 상한을 적용했고, 적재를 감지한 뒤 그 상한을 해제했다.
+
+| 확인 항목 | 결과 |
+|---|---|
+| 인양과 운반 | 팔레트 15 kg과 상자 1 kg으로 하중 16 kg이 발행됐고, 적재 제한 60%가 적용됐다. |
+| 하역 | O1에서 하역했다. 하역 직전 중심 오차는 0.7 cm였고, 팔레트 분리 후 하중 0 kg과 하중 제한 해제를 확인했다. |
+| 복귀와 재고 | 기존 복귀 경로로 대기점에 복귀했다. 최종 중심 오차 약 0.7 cm, 파랑 재고 1 → 0, `DONE`을 확인했다. 진입 대기점부터 반출 미션 완료까지 274초였다. |
+| 복귀 중 신호 | `/bond`의 `collision_monitor` 신호 최대 관측 경과 시간 0.153초, `/scan` 0.414초, `/clock` 0.046초였다. 복귀 구간 표본 294건의 관측값이다. |
+
+이전 시험에서는 하역 후 복귀 중 `collision_monitor`의 하트비트가 4초 동안 수신되지 않아 Nav2가 주행을 중단했다. 이번 재시험에서는 재현되지 않았으며, 이전 신호 누락의 원인은 미확정이다.
+
+영상과 로그는 시험 PC의 `experiments/videos/pr10_return_diagnostics/`에 있다. `real_load_dispatch.mp4`는 전체 재시험 영상이고, `nav_summary.log`, `nav_telemetry.jsonl`, `probe/events.jsonl`에서 신호와 재고 변화를 확인할 수 있다.
+
+### 웹 관제 사람 감지 패널
+
+[웹 관제 PR #10](https://github.com/ksung1411-crypto/factory_amr_nav/pull/10)의 `cdfc6ae`를 별도 환경에서 검증했다. 실제 Gazebo 전방 영상과 안전 모니터 경보가 `index.html`의 사람 감지 패널에 표시됐다. 거리 2.14 m와 감속 30% 경보를 확인했다.
+
+- ROS 서버를 먼저 켠 경우, 페이지를 먼저 연 경우, 연결을 끊고 다시 연결한 경우에 `/safety/alert` 구독은 각각 연결당 한 번이었다.
+- 재연결 뒤 시험 경보 한 건을 발행하자 이력에 한 줄이 표시됐다. Gazebo만 종료하자 웹 연결을 유지한 상태에서 `영상 수신 끊김`이 표시됐다.
+- `person-preview.html`은 통합 시연까지 개발용으로 유지한다.
+
+브라우저 로그와 화면 캡처는 시험 PC의 `experiments/videos/pr10_web_check/`에 있다.
 
 ## 후속 확인
 
 - **전방 RGB 수신율** — `RELIABLE`, 큐 깊이 1을 적용했다. 적용 후 가영님 12/23 시험에서는 입력 2.7 Hz와 자세추정 출력 2.4 Hz가 기록됐다. RTF(실시간 대비 시뮬레이션 속도)가 0.1~0.4였으므로, 실시간에 가까운 조건에서 입력 수신율과 출력률을 각각 다시 측정한다. [RGB 수정 커밋](https://github.com/ksung1411-crypto/factory_amr_nav/commit/6f560c4)
-- **실제 하중·웹 관제 통합** — 가영님의 하중 발행 노드를 연결해 빈차 → 적재 → 하역 후 빈차의 속도 제한 변화를 확인한다. 사람 감지 웹 패널도 연결한다. [공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)
+- **공용 데모 통합** — 기본 대기점 출발부터 반출·복귀까지 실행하면서 실제 하중과 웹 관제 표시를 한 번에 확인한다. [공동 합의안](FORKLIFT_EXPANSION_DESIGN.md#1주차-공동-합의안--합의-완료)
