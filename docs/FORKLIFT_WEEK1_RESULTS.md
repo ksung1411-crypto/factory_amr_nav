@@ -124,6 +124,25 @@ python3 -u experiments/forklift_speed_limit/probe.py "$trial_dir/record-live-loa
 
 브라우저 로그와 화면 캡처는 시험 PC의 `experiments/videos/pr10_web_check/`에 있다.
 
+## 12/29 대기점 출발 실제 하중 왕복
+
+`da7a1af`에서 [시험 런치](../experiments/forklift_speed_limit/trial.launch.py)와 `load.launch.py`를 함께 켜고 `probe.py --external-load`로 상자 1개를 실은 파란 팔레트를 1회 반출했다. 기본 대기점에서 출발해 O1에 하역하고 복귀했으며, 186초 만에 `DONE`으로 끝났다.
+
+| 구간 | 하중 | `/forklift/limit/load` | 병합된 `/speed_limit` | 최고 속도 (최종 명령·오도메트리) |
+|---|---|---|---|---|
+| 인양 전 이동·정렬 | 0 kg | 0 (제한 없음) | 0 (제한 없음) | 1.00 m/s |
+| 인양 → 운반 → 하역 | 16 kg (팔레트 15 + 상자 1) | 60% | 60% | 0.60 m/s |
+| 하역 후 복귀 | 0 kg | 0 (제한 없음) | 0 (제한 없음) | 1.00 m/s |
+
+- 팔레트가 붙어 있는 동안 `/forklift/load`는 16 kg을 유지했고 `측정 불가`는 나오지 않았다.
+- 하역 직전 중심 오차는 0.6 cm, 대기점 복귀 중심 오차는 0.7 cm였다. 파랑 재고는 1 → 0이 됐다.
+- O1로 가는 중 Nav2가 `RegulatedPurePursuitController detected collision ahead!`에 이어 `Controller patience exceeded`로 경로 추종을 한 번 중단했다. 약 2.4초 뒤 복구 동작을 거쳐 다시 출발했다. 원인은 확인하지 않았다.
+- `probe.py`는 성공 메시지를 출력한 뒤 종료 과정에서 세그폴트(종료 코드 139)가 났다. 기록 파일은 모두 저장됐고 원인은 확인하지 않았다.
+
+**확인하지 않은 범위:** 실제 사람 감지 노드는 끄고 사람 감지 제한은 시험용 0(제한 없음)을 넣었으므로, 두 제한이 겹치는 경우는 시험하지 않았다. `측정 불가` 40% 제한도 주행 중에 나오지 않았다. 적재 중 직진 구간의 명령은 0.30 m/s 이하여서 60% 제한이 이 구간의 속도를 낮추는지는 알 수 없다.
+
+로그는 시험 PC의 `experiments/videos/load_limit_1229/`에 있다. 제한 변화는 `record/events.jsonl`, 속도는 `record/telemetry.jsonl`, 하중은 `load_state.csv`에서 확인할 수 있다.
+
 ## 후속 확인
 
 - **전방 RGB 수신율** — `RELIABLE`, 큐 깊이 1을 적용했다. 적용 후 가영님 12/23 시험에서는 입력 2.7 Hz와 자세추정 출력 2.4 Hz가 기록됐다. RTF(실시간 대비 시뮬레이션 속도)가 0.1~0.4였으므로, 실시간에 가까운 조건에서 입력 수신율과 출력률을 각각 다시 측정한다. [RGB 수정 커밋](https://github.com/ksung1411-crypto/factory_amr_nav/commit/6f560c4)
