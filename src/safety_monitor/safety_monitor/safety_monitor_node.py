@@ -9,6 +9,7 @@
 판단 (거리는 라이다 기준, 라이다 = 지게차 중심에서 앞 0.37 m)
   정지  DANGER : 경로 위(지게차 폭 ±0.3 m + 여유 0.5 m 안, 앞쪽) 사람이 2.0 m 안, 또는 어디든 1.2 m 안
                  2.0 m = 감지 지연 0.3초 × 1.0 m/s(0.3 m) + 제동 0.5 m(1.0 m/s², 감속 1.0) + 포크 끝까지 0.73 m + 여유 0.5 m
+  회전 중에는 현재 속도와 명령 속도로 1.2초 동안 차체와 포크가 지나갈 범위도 확인한다.
   감속  CAUTION: 4.0 m 안 → Nav2 최고 속도 30 % (0.3 m/s, 제동 거리 약 0.05 m)
   쓰러짐 PERSON_FALLEN: 어깨–엉덩이 선이 세로에서 60° 넘게 기움(또는 상자가 가로로 김) → 경보, 4.0 m 안이면 정지
   횡단보도 양보 (D-119, 2026-12-02): 카메라로 본 횡단보도 위 사람을 지도 좌표(AMCL TF)로 추적(위치·걷는 속도, 화면 밖으로
@@ -39,6 +40,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
 from factory_interfaces.msg import SafetyAlert
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from nav2_msgs.msg import SpeedLimit
 from rclpy.clock import Clock, ClockType
@@ -66,6 +68,25 @@ def find_model(name):
         if os.path.exists(cand):
             return cand
     return name            # 없으면 ultralytics가 이름으로 내려받음
+
+
+def turning_footprint(people_x, people_y, linear, angular, half_width, margin):
+    """Check a person against the body and forks over the next 1.2 seconds."""
+    if abs(angular) < 0.01:
+        return False
+    radius = linear / angular
+    # Use the same body and fork extents as the Nav2 footprint. The margin
+    # also covers the small gaps between projected poses.
+    for step in range(1, 13):
+        angle = angular * (step / 10)
+        sine, cosine = math.sin(angle), math.cos(angle)
+        dx = people_x - radius * sine
+        dy = people_y - radius * (1 - cosine)
+        x = dx * cosine + dy * sine
+        y = -dx * sine + dy * cosine
+        if -0.5 - margin <= x <= 1.1 + margin and abs(y) <= half_width + margin:
+            return True
+    return False
 
 
 class SafetyMonitor(Node):
@@ -116,6 +137,9 @@ class SafetyMonitor(Node):
         self.tf_listener = TransformListener(self.tf, self)
         self.yield_active = False
         self.v = 0.0                        # 지게차 앞뒤 속도 [m/s] (/odom)
+        self.odom_motion = None
+        self.commanded_motion = None
+        self.stopped_turn = None
 
         self.bridge = CvBridge()
         self.lock = threading.Lock()
@@ -147,7 +171,9 @@ class SafetyMonitor(Node):
         self.create_subscription(Image, '/forklift/camera/image_raw', self.on_image, camera_qos)
         self.create_subscription(LaserScan, p('scan_topic'), lambda m: setattr(self, 'scan', m), qos_profile_sensor_data)
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
-        self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
+        self.create_subscription(Odometry, '/odom', self.on_odometry, qos_profile_sensor_data)
+        # Read the selected command before the safety gate sets it to zero.
+        self.create_subscription(Twist, '/cmd_vel_mux', self.on_command, 10)
         self.stop_pub.publish(Bool(data=False))
         self.create_timer(1.0 / p('rate'), self.step, clock=steady_clock)
         self.get_logger().info(f'안전 모니터 시작: 경로 위 {p("stop_distance")} m·어디든 {p("near_stop_distance")} m 정지, '
@@ -157,6 +183,14 @@ class SafetyMonitor(Node):
     def on_image(self, msg):
         with self.lock:
             self.image = (msg, time.monotonic())
+
+    def on_odometry(self, msg):
+        twist = msg.twist.twist
+        self.v = twist.linear.x
+        self.odom_motion = (time.monotonic(), twist.linear.x, twist.angular.z)
+
+    def on_command(self, msg):
+        self.commanded_motion = (time.monotonic(), msg.linear.x, msg.angular.z)
 
     def on_estop(self, msg):
         if msg.data == self.e_stop:
@@ -224,7 +258,7 @@ class SafetyMonitor(Node):
         if frame is None:
             yld = self.crosswalk(self.robot_pose(), [])
             # During a camera outage keep any explicit stop until a valid frame clears it.
-            if yld or not self.merge_limits:
+            if yld or (not self.merge_limits and not self.stop_active):
                 self.update(yld, yld, [], crosswalk=yld)
             return
         msg, received_at = frame
@@ -232,6 +266,14 @@ class SafetyMonitor(Node):
         h, w = img.shape[:2]
         res = self.model.predict(img[:, :, ::-1], conf=self.p('conf'), classes=[0], verbose=False)[0]
         people = []
+        now = time.monotonic()
+        motions = [motion[1:] for motion in (self.commanded_motion, self.odom_motion)
+                   if motion is not None and now - motion[0] <= 0.3]
+        if self.stop_active and self.stopped_turn is not None:
+            # Keep checking the turn that triggered the stop while the robot is
+            # stationary and Nav2 has no command. Clear it when the person leaves.
+            motions.append(self.stopped_turn)
+        half_width, margin = self.p('half_width'), self.p('path_margin')
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.zeros((0, 4))
         kps = res.keypoints.xy.cpu().numpy() if res.keypoints is not None else None
         kconf = res.keypoints.conf.cpu().numpy() if res.keypoints is not None and res.keypoints.conf is not None else None
@@ -247,8 +289,11 @@ class SafetyMonitor(Node):
                 continue
             px = self.p('lidar_x') + d * math.cos(ang)          # base_link 기준 사람 위치
             py = d * math.sin(ang)
-            on_path = px > 0 and abs(py) <= self.p('half_width') + self.p('path_margin')
-            people.append(dict(d=d, ang=ang, on_path=on_path, fallen=fallen, box=(x1, y1, x2, y2), src=src,
+            on_straight = px > 0 and abs(py) <= half_width + margin
+            turn = next((motion for motion in motions
+                         if turning_footprint(px, py, *motion, half_width, margin)), None)
+            people.append(dict(d=d, ang=ang, on_path=on_straight or turn is not None,
+                               turn=turn, on_straight=on_straight, fallen=fallen, box=(x1, y1, x2, y2), src=src,
                                conf=float(res.boxes.conf[i]), cam=self.ground_distance(cx, y2, h, w),
                                beams=self.lidar_values(a_lo, a_hi)))
 
@@ -281,7 +326,7 @@ class SafetyMonitor(Node):
         if self.p('trace_file'):
             with open(self.p('trace_file'), 'a') as f:
                 ps = ' '.join(f"[{pp['d'] if pp['d'] is None else round(pp['d'], 2)} {pp['src']} {math.degrees(pp['ang']):+.0f}° "
-                              f"{'경로' if pp['on_path'] else '-'} 신뢰도 {pp.get('conf', 0):.2f} 카메라 "
+                              f"{'직선' if pp.get('on_straight') else '회전' if pp.get('turn') else '-'} 신뢰도 {pp.get('conf', 0):.2f} 카메라 "
                               f"{None if pp.get('cam') is None else round(pp['cam'], 2)}]" for pp in people)
                 tr = ' '.join(f"(y {t['y']:.1f} vy {t['vy']:+.1f} n{t['n']})" for t in self.cw_tracks)
                 f.write(f"{time.time():.2f} 정지 {int(stop)} 양보 {int(yld)} v {self.v:.2f} 위치 "
@@ -289,6 +334,8 @@ class SafetyMonitor(Node):
                         f"사람 {len(people)} {ps} 추적 {tr}\n")
         if self.merge_limits and time.monotonic() - received_at > LIMIT_TIMEOUT:
             return
+        self.stopped_turn = next((pp['turn'] for pp in people if pp.get('turn') is not None
+                                  and pp['d'] <= self.p('stop_distance')), None)
         self.update(stop or yld, slow or yld, people, worst, crosswalk=yld)
         if self.merge_limits:
             self.person_decision_at = received_at

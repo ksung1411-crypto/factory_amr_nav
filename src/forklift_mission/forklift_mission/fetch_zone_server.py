@@ -450,7 +450,8 @@ class FetchZoneServer(Node):
         return free
 
     def outbound_approach_slot(self, index, slot, color):
-        if color == 'RED' and index in (1, 2, 3) and 'approach_via' not in slot:
+        if color == 'RED' and index in (1, 2, 3) and (index == 1 or 'approach_via' not in slot):
+            # For O2, RED keeps its northbound entry instead of the shared southbound approach.
             # RED exits facing east. Start with a northbound leg for O2 or a
             # southbound leg for O3/O4 before lining up with the westbound lane.
             entry_y = slot['y'] + 1.2 if index == 1 else -0.85
@@ -470,6 +471,7 @@ class FetchZoneServer(Node):
             raise Aborted('Nav2 경로 계산 서버가 없음')
         pre_x = self.zone['outbound']['pre_drop_x']
         candidates = []
+        rejected = []
         for i, outbound_slot in self.free_outbound_slots():
             slot = self.outbound_approach_slot(i, outbound_slot, color)
             entry = slot.get('approach_entry')
@@ -481,13 +483,14 @@ class FetchZoneServer(Node):
                 stages.append(self.nav_pose(via['x'], via['y'], heading))
             via_length = 0.0
             start = None
-            for stage in stages:
+            for stage_index, stage in enumerate(stages, start=1):
                 leg = self.plan_outbound_leg(stage, start)
                 if not leg:
                     break
                 via_length += self.outbound_path_length(leg)
                 start = stage
             if stages and start is not stages[-1]:
+                rejected.append(f'O{i + 1} 경유점 {stage_index}: 경로 없음')
                 continue
             # Validate the unloading direction on the leg the forklift will drive.
             for offset in (1.2, 1.5, 1.8):
@@ -499,8 +502,13 @@ class FetchZoneServer(Node):
                     length = via_length + self.outbound_path_length(points)
                     # Include the remaining straight drive after Nav2.
                     candidates.append((length + offset, length, i, arrival_error, slot, approach))
+                else:
+                    reason = (f'방향 오차 {math.degrees(arrival_error):.1f}°'
+                              if math.isfinite(arrival_error) else '방향을 확인할 만큼 경로가 없음')
+                    rejected.append(f'O{i + 1} 정렬 거리 {offset:.1f} m: {reason}')
         if not candidates:
-            raise Aborted('하역 방향에 맞춰 진입할 수 있는 출고장 경로를 찾지 못함')
+            details = ', '.join(rejected)
+            raise Aborted(f'하역 방향에 맞춰 진입할 수 있는 출고장 경로를 찾지 못함 ({details})')
         _, length, i, arrival_error, slot, approach = min(candidates, key=lambda item: item[:4])
         self.get_logger().info(f'출고장 O{i + 1}: 접근 경로 {length:.2f} m, '
                                f'마지막 구간 방향 오차 {math.degrees(arrival_error):.1f}°')
@@ -742,6 +750,38 @@ class FetchZoneServer(Node):
         pose.pose.orientation.z, pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         return pose
 
+    def stop_navigation_for_handoff(self, handle, result, what, allow_return_patience=False):
+        started = time.monotonic()
+        handle.cancel_goal_async()
+        # Hold still until Nav2 reports a terminal result, even if a safety
+        # pause clears before the previous controller finishes canceling.
+        while not result.done() and time.monotonic() - started < 5.0:
+            self.stop()
+        self.stop()
+        if not result.done():
+            raise Aborted(f'{what}: 이전 Nav2 목표 종료를 확인하지 못함')
+        outcome = result.result()
+        if outcome.status not in (GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
+            if not (allow_return_patience and self.is_controller_patience_abort(outcome)):
+                raise Aborted(f'{what}: 이전 Nav2 목표 종료를 확인하지 못함')
+        self.get_logger().info(f'{what}: 이전 Nav2 목표 종료 확인 ({time.monotonic() - started:.2f}초)')
+        return outcome
+
+    @staticmethod
+    def is_controller_patience_abort(outcome):
+        return (outcome.status == GoalStatus.STATUS_ABORTED
+                and outcome.result.error_code == FollowPath.Result.PATIENCE_EXCEEDED)
+
+    def wait_for_pedestrian_after_abort(self):
+        # Nav2 can abort before the next camera frame confirms the pedestrian.
+        # Hold zero during that brief gap; an unconfirmed obstacle stays a failure.
+        deadline = time.monotonic() + 2.0
+        while not self.halt['safety'] and time.monotonic() < deadline:
+            self.check_cancel()
+            self.stop()
+        self.check_cancel()
+        return self.halt['safety']
+
     def nav_to(self, x, y, yaw, what, outbound_handoff=False, pickup_handoff=False,
                waypoint_handoff_deg=None, waypoint_handoff_distance=0.20,
                straight_start=None, fixed_poses=None):
@@ -774,10 +814,13 @@ class FetchZoneServer(Node):
         t0 = time.monotonic()
         resumed = False
         retried_tf = False
+        retried_pedestrian = False
+        return_curve = self.stage == 'RETURN' and fixed_poses is not None
         turn_budget = NavTurnBudget(self.pose(self.robot))
         while True:
             t0 += self.wait_while_halted()
-            if resumed:
+            self.check_cancel()
+            if resumed and not return_curve:
                 # 멈추는 사이 목표 바로 옆까지 와 있으면 Nav2를 다시 부르지 않는다: 출발점 ≈ 목표면 경로 계획이
                 # 빈 경로를 내서 실패함 ("plan has 0 poses", 2026-12-02 노랑 출고장 앞). 방향만 맞춘다
                 rx, ry, _ = self.pose(self.robot)
@@ -807,11 +850,9 @@ class FetchZoneServer(Node):
                                   f'({rx:.2f}, {ry:.2f}, {math.degrees(ryaw):.0f}°), '
                                   f'목표 ({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°)')
                 if self.halted():
-                    handle.cancel_goal_async()          # 멈춘 동안 Nav2가 복구 동작을 하지 않게
-                    ts = time.monotonic()
-                    while not res.done() and time.monotonic() - ts < 3.0:
-                        time.sleep(0.05)
-                    paused = True
+                    outcome = self.stop_navigation_for_handoff(
+                        handle, res, what, allow_return_patience=return_curve)
+                    paused = outcome.status != GoalStatus.STATUS_ABORTED
                     break
                 try:
                     robot_pose = self.pose(self.robot)
@@ -843,14 +884,7 @@ class FetchZoneServer(Node):
                                    and distance < waypoint_handoff_distance
                                    and angle < math.radians(waypoint_handoff_deg))
                     if pickup_ok or outbound_ok or waypoint_ok:
-                        handle.cancel_goal_async()
-                        deadline = time.monotonic() + 5.0
-                        while not res.done() and time.monotonic() < deadline:
-                            time.sleep(0.05)
-                        if not res.done() or res.result().status not in (
-                                GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
-                            raise Aborted(f'{what}: Nav2 정렬 인계 실패')
-                        self.stop()
+                        self.stop_navigation_for_handoff(handle, res, what)
                         self.get_logger().info(
                             f'{what}: 실제 위치로 정밀 정렬 인계 ({distance:.2f} m, '
                             f'{math.degrees(angle):.0f}°)')
@@ -861,6 +895,14 @@ class FetchZoneServer(Node):
                 continue                                # 기다렸다가 같은 목표를 다시 보냄
             outcome = res.result()
             if outcome.status != GoalStatus.STATUS_SUCCEEDED:
+                if (return_curve and not retried_pedestrian
+                        and self.is_controller_patience_abort(outcome)
+                        and self.wait_for_pedestrian_after_abort()):
+                    # The loop waits for the safety gate to clear, then sends
+                    # the identical FollowPath goal and retains the turn budget.
+                    retried_pedestrian = True
+                    self.get_logger().info(f'{what}: 보행자 확인, 통과 후 같은 복귀 경로 한 번 재시도')
+                    continue
                 detail = outcome.result.error_msg
                 tf_delay = ('extrapolation into the future' in detail.lower()
                             or outcome.result.error_code in (
