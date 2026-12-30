@@ -221,6 +221,10 @@ def forklift_actions(context, params_file, standby, base_speed):
         Node(package='safety_monitor', executable='cmd_vel_gate', output='screen',
              parameters=[{'merge_speed_limits': merge_speed_limits, 'base_speed_mps': base_speed}]),
     ]
+    if merge_speed_limits and lc('load').lower() == 'true':
+        # 하중 노드: /forklift/limit/load가 없으면 관문이 하중 쪽을 40 %로 제한함 (INTERFACES 6.2)
+        actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
+            os.path.join(get_package_share_directory('forklift_load'), 'launch', 'load.launch.py'))))
     if lc('slam').lower() == 'false':
         actions.append(Node(package='forklift_mission', executable='sim_map_transform',
                             parameters=[{'use_sim_time': True}], output='screen'))
@@ -261,6 +265,8 @@ def generate_launch_description():
                               description='true면 안전 모니터(카메라 자세추정) 실행. 비상정지·속도 관문은 항상 켜짐'),
         DeclareLaunchArgument('merge_speed_limits', default_value='false',
                               description='Gazebo에서 하중·사람 감지 제한을 합쳐 최종 명령에 적용'),
+        DeclareLaunchArgument('load', default_value='true',
+                              description='merge_speed_limits:=true일 때 하중 노드도 실행. 하중 제한을 따로 보내는 시험은 false'),
         DeclareLaunchArgument('use_rviz', default_value='False',
                               description='RViz 띄우기'),
         DeclareLaunchArgument('params_file', default_value=os.path.join(nav_dir, 'params', 'nav2_params.yaml'),

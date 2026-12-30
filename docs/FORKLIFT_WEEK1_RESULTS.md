@@ -190,7 +190,7 @@ python3 -u experiments/forklift_speed_limit/probe.py "$trial_dir/record-live-loa
 
 1/6 합치기에 앞서 시뮬레이션, 실제 안전 모니터, 실제 하중 노드를 한 명령으로 켜고 걷는 사람 3명이 있는 상태에서 파란 팔레트(상자 1개)를 같은 구성으로 2회 반출했다. 2차는 위에서 보는 카메라를 추가해 녹화했다. 웹 관제는 `web.launch.py`로 따로 켰다. **제한 합치기, 안전 정지, 웹 표시는 동작했지만 반출은 2회 모두 O2에 하역한 뒤 대기점 복귀 중 실패했다(`FAILED`).**
 
-하중 노드를 함께 켜려면 `sim_nav.launch.py`에 `load.launch.py` include가 필요하다. 이번에는 `merge_speed_limits:=true`일 때 포함하는 변경안을 복사본에만 적용했고, **저장소에는 아직 반영하지 않았다.** PR #13의 가림 정지도 들어 있지 않다.
+하중 노드를 함께 켜려면 `sim_nav.launch.py`에 `load.launch.py` include가 필요하다. 시험에서는 `merge_speed_limits:=true`일 때 포함하는 변경안을 복사본에 적용했다. 이후 시험 런치에서 끌 수 있도록 `load` 인자를 더해 저장소에 반영했다. PR #13의 가림 정지도 들어 있지 않다.
 
 | 확인 항목 | 결과 |
 |---|---|
