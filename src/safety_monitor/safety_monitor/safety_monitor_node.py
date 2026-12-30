@@ -38,18 +38,19 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from cv_bridge import CvBridge
-from factory_interfaces.msg import SafetyAlert
+from factory_interfaces.msg import LoadState, SafetyAlert
 from nav_msgs.msg import Odometry
 from nav2_msgs.msg import SpeedLimit
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
-from sensor_msgs.msg import Image, LaserScan
+from sensor_msgs.msg import Image, JointState, LaserScan
 from std_msgs.msg import Bool
 from tf2_ros import Buffer, TransformListener
 
 from .cmd_vel_gate import LIMIT_QOS, LIMIT_TIMEOUT
+from .payload_occlusion import PayloadOcclusion
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
 KP_L_SHOULDER, KP_R_SHOULDER, KP_L_HIP, KP_R_HIP = 5, 6, 11, 12      # COCO 관절 번호
@@ -131,6 +132,10 @@ class SafetyMonitor(Node):
         self.last_stop_cond = 0.0
         self.last_slow_cond = 0.0
         self.last_alert = (None, None, 0.0)
+        self.payload_occlusion = PayloadOcclusion()
+        self.payload_report = (False, 0.0)
+        self.fork_height = (0.0, 0.0)
+        self.last_view_frame_at = None
 
         # 판단과 감속 제한 갱신 주기를 단조 시계로 유지한다.
         steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
@@ -148,6 +153,8 @@ class SafetyMonitor(Node):
         self.create_subscription(LaserScan, p('scan_topic'), lambda m: setattr(self, 'scan', m), qos_profile_sensor_data)
         self.create_subscription(Bool, '/e_stop', self.on_estop, LATCHED)
         self.create_subscription(Odometry, '/odom', lambda m: setattr(self, 'v', m.twist.twist.linear.x), 10)
+        self.create_subscription(LoadState, '/forklift/load', self.on_load, 10)
+        self.create_subscription(JointState, '/joint_states', self.on_fork_height, qos_profile_sensor_data)
         self.stop_pub.publish(Bool(data=False))
         self.create_timer(1.0 / p('rate'), self.step, clock=steady_clock)
         self.get_logger().info(f'안전 모니터 시작: 경로 위 {p("stop_distance")} m·어디든 {p("near_stop_distance")} m 정지, '
@@ -157,6 +164,15 @@ class SafetyMonitor(Node):
     def on_image(self, msg):
         with self.lock:
             self.image = (msg, time.monotonic())
+
+    def on_load(self, msg):
+        self.payload_report = (msg.state == LoadState.STATE_LOADED or bool(msg.pallet), time.monotonic())
+
+    def on_fork_height(self, msg):
+        for name, position in zip(msg.name, msg.position):
+            if name == 'lift_joint' and math.isfinite(position):
+                self.fork_height = (position, time.monotonic())
+                break
 
     def on_estop(self, msg):
         if msg.data == self.e_stop:
@@ -225,7 +241,7 @@ class SafetyMonitor(Node):
             yld = self.crosswalk(self.robot_pose(), [])
             # During a camera outage keep any explicit stop until a valid frame clears it.
             if yld or not self.merge_limits:
-                self.update(yld, yld, [], crosswalk=yld)
+                self.update(yld, yld, [], crosswalk=yld, occluded=self.payload_occlusion.active)
             return
         msg, received_at = frame
         img = self.bridge.imgmsg_to_cv2(msg, 'rgb8')
@@ -287,9 +303,23 @@ class SafetyMonitor(Node):
                 f.write(f"{time.time():.2f} 정지 {int(stop)} 양보 {int(yld)} v {self.v:.2f} 위치 "
                         f"{'-' if pose is None else f'({pose[0]:.2f},{pose[1]:.2f},{math.degrees(pose[2]):.0f}°)'} "
                         f"사람 {len(people)} {ps} 추적 {tr}\n")
-        if self.merge_limits and time.monotonic() - received_at > LIMIT_TIMEOUT:
-            return
-        self.update(stop or yld, slow or yld, people, worst, crosswalk=yld)
+        if time.monotonic() - received_at > LIMIT_TIMEOUT:
+            self.payload_occlusion.interrupt()
+            if self.merge_limits or self.payload_occlusion.active:
+                return
+        now = time.monotonic()
+        loaded, load_at = self.payload_report
+        lift, lift_at = self.fork_height
+        # A raised fork also covers deployments that do not run the load node.
+        load_possible = (loaded and now - load_at <= LIMIT_TIMEOUT) or (lift >= 0.03 and now - lift_at <= LIMIT_TIMEOUT)
+        if self.last_view_frame_at is None or received_at - self.last_view_frame_at > LIMIT_TIMEOUT:
+            self.payload_occlusion.interrupt()
+        self.last_view_frame_at = received_at
+        was_occluded = self.payload_occlusion.active
+        occluded = self.payload_occlusion.update(img, load_possible)
+        if was_occluded and not occluded:
+            self.alert(SafetyAlert.LEVEL_INFO, 'PAYLOAD_VIEW_RESTORED', -1.0, '전방 시야 복구')
+        self.update(stop or yld, slow or yld, people, worst, crosswalk=yld, occluded=occluded)
         if self.merge_limits:
             self.person_decision_at = received_at
             limit = float(self.p('slow_percent')) if self.slow_active else 0.0
@@ -385,7 +415,8 @@ class SafetyMonitor(Node):
         self.last_person_limit = limit
         self.last_sent_decision = stamp
 
-    def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False):
+    def update(self, stop_cond, slow_cond, people, worst=None, crosswalk=False, occluded=False):
+        stop_cond = stop_cond or occluded
         now = time.monotonic()
         if stop_cond:
             self.last_stop_cond = now
@@ -397,7 +428,7 @@ class SafetyMonitor(Node):
         if stop != self.stop_active:
             self.stop_active = stop
             self.stop_pub.publish(Bool(data=stop))
-            self.get_logger().warn('사람 가까움 → 정지' if stop else '정지 해제')
+            self.get_logger().warn(('적재물로 전방 시야 가림 → 정지' if occluded else '사람 가까움 → 정지') if stop else '정지 해제')
         if slow != self.slow_active:
             self.slow_active = slow
             if not self.merge_limits:
@@ -408,6 +439,9 @@ class SafetyMonitor(Node):
         if crosswalk != self.yield_active:
             self.yield_active = crosswalk
             self.get_logger().warn('횡단보도에 사람 → 앞에서 대기' if crosswalk else '횡단보도 비었음 → 진행')
+        if occluded:
+            self.alert(SafetyAlert.LEVEL_DANGER, 'PAYLOAD_VIEW_OCCLUDED', -1.0, '적재물로 전방 시야 가림 — 정지')
+            return
         if crosswalk:
             self.alert(SafetyAlert.LEVEL_DANGER, 'PERSON_ON_PATH', -1.0, '횡단보도에 사람 — 건널 때까지 대기')
             return
@@ -446,9 +480,9 @@ class SafetyMonitor(Node):
             color = (0, 0, 230) if (pp['on_path'] and pp['d'] is not None and pp['d'] <= self.p('stop_distance')) else (0, 180, 255)
             cv2.putText(img, label.replace('라이다', 'lidar').replace('카메라', 'cam').replace('거리 모름', '?'),
                         (x1, max(15, y1 - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-        state = 'STOP' if self.stop_active else ('SLOW' if self.slow_active else 'OK')
+        state = ('VIEW BLOCKED' if self.payload_occlusion.active else 'STOP') if self.stop_active else ('SLOW' if self.slow_active else 'OK')
         cv2.putText(img, state, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
-                    (0, 0, 230) if state == 'STOP' else ((0, 180, 255) if state == 'SLOW' else (0, 200, 0)), 2)
+                    (0, 0, 230) if self.stop_active else ((0, 180, 255) if state == 'SLOW' else (0, 200, 0)), 2)
         out = self.bridge.cv2_to_imgmsg(img, 'bgr8')
         out.header = msg.header
         self.img_pub.publish(out)
