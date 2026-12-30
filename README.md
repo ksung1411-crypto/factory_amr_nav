@@ -282,7 +282,7 @@ ros2 launch factory_bringup forklift_only.launch.py      # 지게차 담당 개�
 # 규칙: src/factory_bringup/launch/parts.py 맨 위. world·/clock·/world/factory/create 브리지는 factory_gazebo/world.launch.py가 띄움
 
 # 6) 웹 관제: 시뮬레이션과 하중 노드를 켠 뒤 브라우저에서 http://localhost:8000
-ros2 launch forklift_load load.launch.py
+ros2 launch forklift_load load.launch.py                 # merge_speed_limits:=true로 켠 시뮬레이션에는 이미 포함됨
 ros2 launch factory_web web.launch.py
 ```
 

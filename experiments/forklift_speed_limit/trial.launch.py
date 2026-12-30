@@ -8,6 +8,8 @@ def generate_launch_description():
     return LaunchDescription([
         SetLaunchConfiguration('merge_speed_limits','true'),
         SetLaunchConfiguration('safety','false'),
+        # probe.py publishes the load limit itself; start load.launch.py separately for --external-load.
+        SetLaunchConfiguration('load','false'),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(str(src)),
             launch_arguments={'with_person':'false','headless':'true','pedestal_collision':'false'}.items())
     ])
